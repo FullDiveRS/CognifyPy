@@ -37,6 +37,7 @@ from .diagnostics import diagnose_gguf
 from .safetensors import (SafetensorsExportResult, SafetensorsWriter, distribute,
                           index_filename, shard_filename)
 from . import tokenizer as tokenizer_export
+from ..learning.byte_tokenizer import ByteLevelTokenizer
 from . import llamacpp
 from .options import ExportOptions
 from ..core.jinja import (TEMPLATE_GENERATOR, cognify_chat_template,
@@ -751,10 +752,47 @@ class MindExporter:
     @staticmethod
     def export_tokenizer(mind: "Mind", directory: str,
                          options: Optional[ExportOptions] = None) -> int:
+        """Exports the tokenizer set and returns the vocabulary size. Three
+        modes:
+
+        * ``options.tokenizer_file`` — the export USES that tokenizer file
+          (byte-BPE file, HF tokenizer.json or vocab.json) instead of
+          rebuilding a vocabulary from the corpus;
+        * ``options.byte_level_tokenizer`` — train a byte-level BPE tokenizer
+          on the corpus (the fast byte mode) and export it;
+        * default — the word-level WordPiece vocabulary from the corpus.
+
+        Every mode writes tokenizer.json + vocab.json + special_tokens_map.json;
+        the byte modes additionally write cognify_tokenizer.json (the native
+        file the model itself loads merges back from).
+        """
         options = options or ExportOptions()
         corpus = tokenizer_export.collect_corpus(mind)
+
+        if options.tokenizer_file:
+            from_file = ByteLevelTokenizer.load(options.tokenizer_file)
+            if from_file is not None:
+                return tokenizer_export.write_byte_level(directory, from_file, mind.name)
+            loaded = tokenizer_export.load_vocab(options.tokenizer_file)
+            if loaded is None:
+                raise FileNotFoundError(
+                    f"'{options.tokenizer_file}' holds no usable tokenizer "
+                    "(expected a byte-BPE file, tokenizer.json or vocab.json)")
+            return tokenizer_export.write(directory, loaded, mind.name)
+
+        if options.byte_level_tokenizer:
+            trained = ByteLevelTokenizer.train(corpus, max(0, int(options.byte_merges)))
+            return tokenizer_export.write_byte_level(directory, trained, mind.name)
+
         vocab = tokenizer_export.build_vocab(corpus, options.vocab_size)
         return tokenizer_export.write(directory, vocab, mind.name)
+
+    @staticmethod
+    def uses_byte_level_tokenizer(options: ExportOptions) -> bool:
+        """True when the options export a byte-level tokenizer (file or freshly trained)."""
+        return bool(options.byte_level_tokenizer) or (
+            bool(options.tokenizer_file)
+            and ByteLevelTokenizer.load(options.tokenizer_file) is not None)
 
     @staticmethod
     def export_bundle(mind: "Mind", directory: str,
@@ -790,6 +828,8 @@ class MindExporter:
         vocab_size = MindExporter.export_tokenizer(mind, str(out / "tokenizer"), options)
         produced += ["tokenizer/tokenizer.json", "tokenizer/vocab.json",
                      "tokenizer/special_tokens_map.json"]
+        if MindExporter.uses_byte_level_tokenizer(options):
+            produced.append("tokenizer/cognify_tokenizer.json")
 
         # 4. llama.cpp training / fine-tuning / quantization set.
         corpus = tokenizer_export.collect_corpus(mind)
@@ -808,6 +848,9 @@ class MindExporter:
             "tensor_count": len(tensors),
             "cycles_trained": mind.cycle_count,
             "export_options": {
+                "tokenizer": ("byte-bpe"
+                              if MindExporter.uses_byte_level_tokenizer(options)
+                              else "wordpiece"),
                 "quantization": options.quantization_type,
                 "context_length": options.context_length,
                 "batch_size": options.batch_size,
@@ -820,6 +863,8 @@ class MindExporter:
         produced.append("config.json")
 
         # 6. README explaining the bundle.
+        tokenizer_kind = ("byte-level BPE"
+                          if MindExporter.uses_byte_level_tokenizer(options) else "WordPiece")
         if st.is_sharded:
             st_row = (f"| `{name}-00001-of-{st.written_shards:05d}.safetensors` "
                       f"(+ `{name}.safetensors.index.json`) | Hugging Face SHARDED "
@@ -838,7 +883,8 @@ Produced by ``cognify.export.MindExporter`` from a live cognitive mind.
 | `{name}.gguf` | GGUF v3 archive: mind metadata + MicroNet weights + Q-table + transformer weights (F32, 32-byte aligned). Inspect: `gguf-dump {name}.gguf` |
 | `{name}-llamacpp.gguf` | llama.cpp-RUNNABLE gpt2 GGUF of the trained neural language model — load in llama.cpp, Unsloth, llama-cpp-python |
 {st_row}
-| `tokenizer/tokenizer.json` | HF WordPiece tokenizer built from the mind's corpus ({vocab_size} entries) |
+| `tokenizer/tokenizer.json` | HF tokenizer ({tokenizer_kind} model, {vocab_size} entries) |
+| `tokenizer/cognify_tokenizer.json` | Native byte-BPE tokenizer file (merge list; what the model itself loads) |
 | `train_config.json` | llama.cpp finetune-style hyperparameter config |
 | `finetune.sh` | Ready-to-run `llama-finetune` (LoRA) command |
 | `quantize.sh` | `llama-quantize` pipeline -> Q4_K_M / Q5_K_M / Q8_0 |

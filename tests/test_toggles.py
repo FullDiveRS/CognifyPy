@@ -106,7 +106,9 @@ class TestWithAllModules:
         mind = MindBuilder("Full").with_all_modules().build()
         assert all(mind.flags.values())
         assert cap_names(mind) == {"embeddings", "multilingual", "vision",
-                                   "audio", "code", "media_generation", "tool_use"}
+                                   "audio", "code", "media_generation", "tool_use",
+                                   "coding_agent", "data_analytics", "security",
+                                   "translation", "music"}
 
     def test_known_capabilities_listing(self):
         assert "thinking" in KNOWN_CAPABILITIES
