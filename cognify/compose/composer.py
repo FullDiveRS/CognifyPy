@@ -144,7 +144,8 @@ class ResponseComposer:
         # for the direct answer
         tool_answered = any(inv.success for inv in ctx.tool_invocations)
         confident = ((ctx.answer is not None and ctx.answer.confidence >= 0.65)
-                     or tool_answered)
+                     or tool_answered
+                     or self.headline_percept(ctx) is not None)
         if (chosen_key not in ("direct", "emotional", "share_thought")
                 and confident and "direct" in candidates):
             chosen_key = "direct"
@@ -224,7 +225,23 @@ class ResponseComposer:
     _BACKGROUND_PERCEPTS = {"embeddings"}
     # priority order for headline-worthy percepts (multilingual last: it
     # usually just tells us the input was English, which is not news)
-    _HEADLINE_ORDER = ("media_generation", "vision", "audio", "code", "multilingual")
+    _HEADLINE_ORDER = ("media_generation", "vision", "audio", "code",
+                       "coding_agent", "data_analytics", "security", "music",
+                       "translation", "multilingual")
+
+    def headline_percept(self, ctx: CognitiveContext):
+        """The first headline-worthy percept, or None.
+
+        Cognify-C# parity: the capability modules set the cycle's response
+        directly (first module wins), so a capability that perceived
+        something owns the reply — style rolls never bury it."""
+        for name in self._HEADLINE_ORDER:
+            if name in ctx.percepts and name not in self._BACKGROUND_PERCEPTS:
+                percept = ctx.percepts[name]
+                if name == "multilingual" and getattr(percept, "language", "en") == "en":
+                    continue          # "it was English" is not a headline
+                return percept
+        return None
 
     def _direct_text(self, ctx: CognitiveContext) -> str:
         if ctx.tool_invocations:

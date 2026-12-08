@@ -279,6 +279,80 @@ MindExporter.export_bundle(mind, "export/yume")
 
 Individual exports: `MindExporter.export_gguf(mind, "yume.gguf")` (archive), `MindExporter.export_gguf_llama_cpp(mind, "yume-llamacpp.gguf")` (**runnable gpt2 GGUF**), `.export_safetensors(...)`, `.export_tokenizer(mind, "tokenizer/")`. Export APIs take a **file** path; an **existing directory** target writes the file inside it named after the mind (`<dir>/yume.gguf`, `<dir>/yume-llamacpp.gguf`, `<dir>/yume.safetensors`), and missing parent folders are created — no more raw `IsADirectoryError` / `PermissionError` from pointing the exporter at a folder. The runnable GGUF needs a **trained** transformer: `train_file` / conversation only feed the training buffer, and the automatic pass fires by itself only after ~800 new buffered tokens — for scripted or small corpora call `mind.train_deep_model()` explicitly before exporting.
 
+**Byte-level tokenization (fast mode).** The neural model can tokenize raw
+UTF-8 bytes directly instead of normalized words:
+`TransformerConfig(tokenizer=ModelTokenizer.BYTE_LEVEL)` (optionally with a
+trained `byte_tokenizer=`). Encoding becomes a byte-to-id map — no
+lowercasing, no regex, no dictionary lookups, and no text is ever out of
+vocabulary — the vocabulary is fixed at 260 pieces (4 specials + 256 bytes)
+plus learned merges, and generation decodes pieces back through UTF-8. A
+byte-level BPE tokenizer trains from the mind's corpus and persists to a
+`cognify_tokenizer.json` tokenizer file (`ByteLevelTokenizer.train` /
+`.save` / `.load`; the same file format the C# fork writes). Exports support
+both directions: `ExportOptions(byte_level_tokenizer=True, byte_merges=256)`
+trains and ships a byte tokenizer (an HF BPE `tokenizer.json` with the
+ByteLevel pre-tokenizer plus the native merge file), and
+`ExportOptions(tokenizer_file="tokenizer/cognify_tokenizer.json")` makes the
+bundle USE an existing tokenizer file unchanged (byte file, HF
+`tokenizer.json` or plain `vocab.json`).
+
+**Image, video and audio codecs (pure stdlib).** The media stack is mirrored
+from the C# fork's codec rounds:
+
+* **JPEG** — `capabilities/jpeg_codec.py`: decodes baseline AND progressive
+  Huffman-coded JPEGs (gray, YCbCr with any chroma subsampling, restart
+  markers, EXIF orientation, Adobe transform) and encodes baseline JPEGs with
+  4:2:0 chroma subsampling and the standard Huffman tables. On Pillow-written
+  reference files the decoder matches Pillow's own decode within a mean
+  difference of ~2 gray levels (no external dependencies).
+* **PNG** — `encode_png(..., adaptive=True)` picks the best scanline filter
+  per row (minimum-sum-of-absolute-differences heuristic): the gradient test
+  image compresses to about 2% of the filter-None size. `decode_png` covers
+  bit depths 1/2/4/8/16, gray, RGB, palette, gray+alpha and RGBA, both
+  progressive (Adam7) and non-interlaced.
+* **BMP / PNM** — BMP decode for 1/4/8-bit palette and 24/32-bit files
+  (BITMAPCOREHEADER and BITMAPINFOHEADER and later) plus a 24-bit encoder;
+  PNM decode for P1-P6 (ASCII and binary, maxval up to 65535) plus binary
+  PPM encoding.
+* **GIF** — `capabilities/gif_codec.py`: decodes EVERY frame of any standard
+  GIF (global/local color tables, sub-rectangle frames, interlacing,
+  transparency, all three disposal methods) composited the way a browser
+  shows it; encodes animated GIF89a over a palette fitted to the frames'
+  actual colors (exact at <=256 colors, median-cut otherwise) with NETSCAPE
+  looping.
+* **AVI** — `encode_avi` writes uncompressed 24-bit DIB clips with exact
+  chunk accounting (any width — rows are padded; the declared RIFF size is
+  verified before returning) so the files pass strict walkers and ffprobe;
+  `decode_avi` reads the same profile back frame by frame and refuses
+  compressed codecs by name.
+* **WAV** — `decode_wav` reads 8/16/24/32-bit PCM, 32/64-bit float and
+  G.711 A-law / µ-law WAVs, including WAVE_FORMAT_EXTENSIBLE headers, with
+  plausibility checks on the header fields.
+* `MediaFileStore` numbers files continuously across restarts (never
+  overwriting an earlier creation), lists newest-first and resolves names
+  with a path-traversal guard; `match_generation_intent` /
+  `parse_size_hint` / `without_size_hint` port the generation-intent parser
+  (user casing kept, "draw a cat"/"sing X"/"synthesize X" understood,
+  conditionals like "... if so say yes" never hijack speech).
+
+**Code tools.** `capabilities/code.py` carries the C# code-round parity:
+
+* a string-aware static analyzer (`analyze_code`) that skips string literals
+  and comments before counting, so a "(" inside a string never unbalances a
+  snippet — plus line counts, comment ratio, nesting depth, TODO markers,
+  long lines, mixed indentation/line endings and concrete lint findings;
+* weighted language detection across 14 languages (C#, Java, TypeScript
+  checked before JavaScript, Python, Go, Rust, C++, Ruby, PHP, SQL, shell,
+  HTML, CSS, JSON, YAML) with alias normalization (`"C#"` -> `csharp`);
+* scaffolds in C#, Python, JavaScript, TypeScript and SQL — with a SQL
+  dialect option (PostgreSQL, MySQL, SQL Server, SQLite, Oracle; inferred
+  from the request's engine words), generated names that keep underscores
+  and never collide with language keywords, and descriptions that cannot
+  break out of comments;
+* Markdown fence parsing: every fenced block (``` or ~~~) in a message is
+  analyzed line by line with its info-string language, and code requests
+  name the target language explicitly.
+
 **The llama.cpp-runnable GGUF** — `export_gguf_llama_cpp` (also written by `export_bundle` when the transformer is trained, and by the demo's `/export` command) maps the neural language model onto the **stock `gpt2` architecture**, so llama.cpp / llama-cpp-python / Unsloth can load it, tokenize with the bundled word-level tokenizer and generate:
 
 * exact llama.cpp tensor names — `token_embd.weight`, `position_embd.weight`, `blk.N.attn_norm`, `blk.N.attn_qkv` (Q/K/V fused exactly as GPT-2's `c_attn`), `blk.N.attn_output`, `blk.N.ffn_up`, `blk.N.ffn_down`, `output_norm`; the output head is weight-tied (omitted, matching how the model trains).

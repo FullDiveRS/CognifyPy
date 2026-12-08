@@ -17,6 +17,19 @@ class ExportOptions:
     # so expect gradually degraded coherence well beyond it.
     llamacpp_context_length: Optional[int] = None
     vocab_size: int = 4096
+    # Export mode that USES an existing tokenizer file instead of rebuilding
+    # the vocabulary from the corpus: the bundle ships the exact tokenizer the
+    # model was trained with. Accepts a byte-BPE tokenizer file
+    # (cognify_tokenizer.json), a Hugging Face tokenizer.json or a plain
+    # vocab.json token->id map.
+    tokenizer_file: Optional[str] = None
+    # Train a byte-level BPE tokenizer on the corpus and export it (the fast
+    # mode the model itself tokenizes in when TransformerConfig.tokenizer is
+    # ModelTokenizer.BYTE_LEVEL). Ignored when tokenizer_file holds a byte
+    # tokenizer.
+    byte_level_tokenizer: bool = False
+    # How many merges the byte-level tokenizer trains (when enabled).
+    byte_merges: int = 256
     quantization_type: str = "Q4_K_M"
     context_length: int = 512
     batch_size: int = 8

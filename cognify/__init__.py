@@ -14,7 +14,7 @@ from .core.stimulus import Modality, Stimulus
 from .core.thought_stream import Thought, ThoughtStage, ThoughtStream
 from .emotions.feeling import FeelingSnapshot
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "Mind", "MindBuilder", "Stimulus", "Modality",

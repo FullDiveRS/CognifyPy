@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
+from .byte_tokenizer import ModelTokenizer
 from .next_token import NextTokenModel, TokenPrediction
 from .transformer import TransformerLM
 
@@ -25,7 +26,10 @@ def predict_next(ngram: NextTokenModel, neural: Optional[TransformerLM],
     count = max(1, count)
     from_ngram = ngram.predict_next(context, max(count * 5, 25))
 
-    if neural is None or not neural.is_trained:
+    # A byte-level transformer predicts byte pieces, which cannot blend
+    # with the n-gram's word candidates — keep the blend word-only.
+    if (neural is None or not neural.is_trained
+            or neural.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL):
         return from_ngram[:count]
 
     from_neural = neural.predict_next(context, max(count * 5, 25))

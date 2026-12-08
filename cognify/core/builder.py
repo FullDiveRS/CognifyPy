@@ -22,6 +22,7 @@ from .options import (ConversationalOptions, ExpressionOptions,
 KNOWN_CAPABILITIES: tuple = (
     "reasoning", "thinking", "learning", "emotions", "memory", "goals", "personality",
     "vision", "audio", "embeddings", "multilingual", "tool_use", "code", "media_generation",
+    "coding_agent", "data_analytics", "security", "translation", "music",
 )
 
 #: Friendly aliases (Cognify-C# style names included).
@@ -72,7 +73,9 @@ class MindBuilder:
         self._caps: Dict[str, bool] = {
             "embeddings": True, "multilingual": False, "tool_use": False,
             "vision": False, "audio": False, "code": False,
-            "media_generation": False,
+            "media_generation": False, "coding_agent": False,
+            "data_analytics": False, "security": False, "translation": False,
+            "music": False,
         }
         self._tools: List[Callable] = []
         self._extra_caps: List[Capability] = []
@@ -402,6 +405,21 @@ class MindBuilder:
     def enable_media_generation(self, enabled: bool = True) -> "MindBuilder":
         return self._set_cap("media_generation", enabled)
 
+    def enable_coding_agent(self, enabled: bool = True) -> "MindBuilder":
+        return self._set_cap("coding_agent", enabled)
+
+    def enable_data_analytics(self, enabled: bool = True) -> "MindBuilder":
+        return self._set_cap("data_analytics", enabled)
+
+    def enable_security(self, enabled: bool = True) -> "MindBuilder":
+        return self._set_cap("security", enabled)
+
+    def enable_translation(self, enabled: bool = True) -> "MindBuilder":
+        return self._set_cap("translation", enabled)
+
+    def enable_music(self, enabled: bool = True) -> "MindBuilder":
+        return self._set_cap("music", enabled)
+
     def enable_tool_use(self, enabled: bool = True,
                         include_builtins: bool = True) -> "MindBuilder":
         self._set_cap("tool_use", enabled)
@@ -515,6 +533,21 @@ class MindBuilder:
             capabilities.append(CodeCapability())
         if self._caps.get("media_generation"):
             capabilities.append(MediaGenerationCapability())
+        if self._caps.get("coding_agent"):
+            from ..capabilities.coding_agent import CodingAgentCapability
+            capabilities.append(CodingAgentCapability())
+        if self._caps.get("data_analytics"):
+            from ..capabilities.data_analytics import DataAnalyticsCapability
+            capabilities.append(DataAnalyticsCapability())
+        if self._caps.get("security"):
+            from ..capabilities.security import SecurityCapability
+            capabilities.append(SecurityCapability())
+        if self._caps.get("translation"):
+            from ..capabilities.translation import TranslationCapability
+            capabilities.append(TranslationCapability())
+        if self._caps.get("music"):
+            from ..capabilities.music import MusicCapability
+            capabilities.append(MusicCapability())
         if self._caps.get("tool_use"):
             for fn in self._tools:
                 registry.register(fn)

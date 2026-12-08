@@ -23,6 +23,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..util import tokenize as _util_tokenize
 from .adam import AdamOptimizer
+from .byte_tokenizer import (MERGE_BASE, SPECIAL_TOKENS, ByteLevelTokenizer,
+                             ByteMapper, ModelTokenizer)
 from .deep_net import gelu, gelu_grad
 from .next_token import TokenPrediction
 
@@ -41,8 +43,9 @@ MAX_BUFFERED_SENTENCES = 1000
 class TransformerConfig:
     """Architecture + training knobs.
 
-    The defaults are sized for a PURE-PYTHON CPU budget (the C# mirror
-    defaults to dim 32 / 4 heads / 2 layers): still a real causal
+    The defaults are sized for a PURE-PYTHON CPU budget and the C# mirror
+    ships the SAME numbers (dim 16 / 2 heads / 1 layer / context 12 /
+    FFN x2, auto-train 800 tokens / 3 epochs): still a real causal
     transformer with attention, but small enough that a lazy training pass
     inside a cognitive cycle stays in the seconds range. Pass a bigger
     config when you have the patience — the architecture is identical.
@@ -61,6 +64,14 @@ class TransformerConfig:
     batch_size: int = 16
     max_windows_per_epoch: int = 96
     grad_clip: float = 1.0
+    # How text becomes tokens: WORD (default) normalizes and looks every word
+    # up in the dictionary; BYTE_LEVEL tokenizes raw UTF-8 bytes — a straight
+    # byte-to-id map, faster to tokenize, and no text is ever out of
+    # vocabulary.
+    tokenizer: ModelTokenizer = ModelTokenizer.WORD
+    # Byte-level tokenizer (optionally with trained merges) used when
+    # tokenizer is BYTE_LEVEL; None means plain bytes.
+    byte_tokenizer: Optional[ByteLevelTokenizer] = None
 
     def validate(self) -> None:
         if self.dim <= 0 or self.heads <= 0 or self.layers <= 0 or self.context_len <= 2:
@@ -149,11 +160,16 @@ class TransformerLM:
 
         self._vocab: List[str] = [_PAD, _UNK, _BOS, _EOS]
         self._index: Dict[str, int] = {t: i for i, t in enumerate(self._vocab)}
+        self._bpe = ByteLevelTokenizer()
+        if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+            self._init_byte_vocab()
         self._buffer: List[str] = []
         self._tokens_observed = 0
         self._tokens_since_train = 0
         self._epochs_trained = 0
         self._last_loss = 0.0
+        # Per-token inference bias (byte weights; Cognify-C# parity).
+        self._byte_bias: Optional[List[float]] = None
 
         d, t, f = self.cfg.dim, self.cfg.context_len, self.cfg.dim * self.cfg.ffn_mult
         self._wte: List[List[float]] = []
@@ -178,6 +194,32 @@ class TransformerLM:
     @property
     def is_trained(self) -> bool:
         return self._epochs_trained > 0
+
+    def set_byte_weights(self, bias: Optional[List[float]]) -> None:
+        """Installs (or clears) a per-token inference bias on a BYTE_LEVEL
+        model — the 256 byte weights (+ merges) flatten onto the vocabulary;
+        specials stay at 0. Applied at prediction/generation only, never in
+        training. Mirrors the C# TransformerLM.SetByteWeights."""
+        if bias is None:
+            self._byte_bias = None
+            return
+        if self.cfg.tokenizer != ModelTokenizer.BYTE_LEVEL:
+            raise ValueError("Byte weights apply to ByteLevel tokenizer models only.")
+        if len(bias) != len(self._vocab):
+            raise ValueError(f"Byte weight vector must match the vocabulary "
+                             f"({len(self._vocab)} tokens), got {len(bias)}.")
+        self._byte_bias = list(bias)
+
+    @property
+    def byte_weights(self) -> Optional[List[float]]:
+        """The installed per-token bias (None when unset)."""
+        return list(self._byte_bias) if self._byte_bias is not None else None
+
+    def _biased_logits(self, logits: List[float]) -> List[float]:
+        if self._byte_bias is None:
+            return logits
+        return [logits[i] + (self._byte_bias[i] if i < len(self._byte_bias) else 0.0)
+                for i in range(len(logits))]
 
     @property
     def vocabulary_size(self) -> int:
@@ -266,15 +308,21 @@ class TransformerLM:
             if not sentence:
                 continue
             self._buffer.append(sentence)
-            words = self._tokenize(sentence)
-            self._tokens_observed += len(words)
-            self._tokens_since_train += len(words)
             grew = False
-            for w in words:
-                if w not in self._index and len(self._vocab) < self.cfg.max_vocab:
-                    self._index[w] = len(self._vocab)
-                    self._vocab.append(w)
-                    grew = True
+            if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+                # Fixed byte vocabulary: count the byte tokens, nothing grows.
+                count = len(self._bpe.encode(sentence))
+                self._tokens_observed += count
+                self._tokens_since_train += count
+            else:
+                words = self._tokenize(sentence)
+                self._tokens_observed += len(words)
+                self._tokens_since_train += len(words)
+                for w in words:
+                    if w not in self._index and len(self._vocab) < self.cfg.max_vocab:
+                        self._index[w] = len(self._vocab)
+                        self._vocab.append(w)
+                        grew = True
             if grew:
                 self._init_vocab_embeddings()
                 self._adam.reset()
@@ -285,11 +333,41 @@ class TransformerLM:
     def _tokenize(text: str) -> List[str]:
         return _util_tokenize(text) if text else []
 
+    def _init_byte_vocab(self) -> None:
+        """Byte-level mode: the vocabulary is FIXED — specials, all 256 bytes
+        and the trained merges — so observation never grows it and encoding
+        never touches a dictionary. Token strings use the byte<->unicode map
+        so they stay printable in exports and snapshots. Must run before the
+        embedding table is sized."""
+        self._bpe = self.cfg.byte_tokenizer or ByteLevelTokenizer()
+        vocab = list(SPECIAL_TOKENS)
+        for b in range(256):
+            vocab.append(ByteMapper.char_for_byte(b))
+        for i in range(self._bpe.merge_count):
+            vocab.append(self._bpe.piece_text(MERGE_BASE + i))
+        self._vocab = vocab
+        self._index = {t: i for i, t in enumerate(vocab)}
+
     def _encode_word(self, word: str) -> int:
         return self._index.get(word, _UNK_ID)
 
+    def _encode_text(self, text: str) -> List[int]:
+        """Text -> token ids for the configured tokenizer: word mode walks the
+        normalized words through the dictionary; byte mode maps UTF-8 bytes
+        (collapsing trained merges) straight to ids."""
+        if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+            return self._bpe.encode(text)
+        return [self._encode_word(w) for w in self._tokenize(text or "")]
+
+    def _token_text(self, piece_id: int) -> str:
+        """Printable text of a token id in either mode (byte pieces in the
+        byte<->unicode map form, e.g. a leading space shows as \u0120)."""
+        if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+            return self._bpe.piece_text(piece_id)
+        return self._vocab[piece_id]
+
     def _encode_context(self, context: str) -> List[int]:
-        ids = [self._encode_word(w) for w in self._tokenize(context or "")]
+        ids = self._encode_text(context or "")
         if not ids:
             ids = [_BOS_ID]
         return ids[-self.cfg.context_len:]
@@ -318,7 +396,7 @@ class TransformerLM:
                 else TransformerTrainOptions(epochs=max(1, epochs) if epochs is not None else 8))
         self._tokens_since_train = 0
 
-        total_tokens = sum(len(self._tokenize(s)) for s in self._buffer)
+        total_tokens = sum(len(self._encode_text(s)) for s in self._buffer)
         if total_tokens < 2:
             return TransformerTrainingReport(0, 0, self._last_loss, self._last_loss,
                                              self.n_params, len(self._vocab),
@@ -333,7 +411,7 @@ class TransformerLM:
         xs: List[List[int]] = []
         ys: List[List[int]] = []
         for sentence in self._buffer:
-            ids = [_BOS_ID] + [self._encode_word(w) for w in self._tokenize(sentence)] + [_EOS_ID]
+            ids = [_BOS_ID] + self._encode_text(sentence) + [_EOS_ID]
             length = len(ids)
             for st in range(length - 1):
                 max_e = min(length, st + 1 + self.cfg.context_len)
@@ -872,8 +950,8 @@ class TransformerLM:
             return []
         tokens = self._pad(self._encode_context(context))
         cache = self._forward(tokens, training=False)
-        probs = self._softmax(cache["logits"][-1])
-        scored = [(self._vocab[i], probs[i]) for i in range(_SPECIAL_COUNT, len(self._vocab))
+        probs = self._softmax(self._biased_logits(cache["logits"][-1]))
+        scored = [(self._token_text(i), probs[i]) for i in range(_SPECIAL_COUNT, len(self._vocab))
                   if probs[i] > 1e-9]
         scored.sort(key=lambda pair: -pair[1])
         top = scored[:count]
@@ -886,10 +964,10 @@ class TransformerLM:
         """Mean per-token log-probability of the text (0 = no opinion)."""
         if not self.is_trained:
             return 0.0
-        words = self._tokenize(text or "")
-        if not words:
+        encoded = self._encode_text(text or "")
+        if not encoded:
             return 0.0
-        ids = [_BOS_ID] + [self._encode_word(w) for w in words] + [_EOS_ID]
+        ids = [_BOS_ID] + encoded + [_EOS_ID]
         total, n = 0.0, 0
         for pos in range(1, len(ids)):
             window = self._pad(ids[max(0, pos - self.cfg.context_len):pos])
@@ -913,11 +991,11 @@ class TransformerLM:
         if not self.is_trained:
             return ""
         ids = self._encode_context(prompt)
-        produced: List[str] = []
+        produced: List[int] = []
         for _ in range(max(1, max_tokens)):
             window = self._pad(ids)
             cache = self._forward(window, training=False)
-            logits = cache["logits"][-1]
+            logits = self._biased_logits(cache["logits"][-1])
             m = max(logits[_EOS_ID:])
             weights = [math.exp((logits[i] - m) / max(0.05, temperature))
                        for i in range(_EOS_ID, len(self._vocab))]
@@ -935,9 +1013,100 @@ class TransformerLM:
                     break
             if chosen == _EOS_ID:
                 break
-            produced.append(self._vocab[chosen])
+            produced.append(chosen)
             ids.append(chosen)
-        return " ".join(produced)
+        if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+            return self._bpe.decode(produced)  # pieces are bytes: join them, not with spaces
+        return " ".join(self._vocab[i] for i in produced)
+
+    def apply_tensors(self, tensors, pad_seed: int = 42) -> int:
+        """Writes external (already canonicalized) tensors into the live model
+        — the write half of the weight-translation pipeline. Names follow
+        :meth:`export_tensors` ("cognify.transformer.wte",
+        "cognify.transformer.l0.attn.wq", ...). Shape-compatible tensors are
+        applied in place; the token embedding table is reconciled to the
+        model's vocabulary (pad unseen rows with N(0, 0.02) noise, truncate
+        surplus); the Adam moments reset afterwards. Mirrors the C#
+        ``TransformerLM.ApplyTensors``. Returns the number applied; unknown
+        names are skipped, never guessed.
+
+        Each entry is ``(name, matrix_or_None, vector_or_None)`` with
+        matrices row-major ``[out][in]``.
+        """
+        d = self.cfg.dim
+        ctx_len = self.cfg.context_len
+        f = d * self.cfg.ffn_mult
+        rng = random.Random(pad_seed)
+        applied = 0
+
+        def next_gauss():
+            return self._rng_gauss(rng)
+
+        for name, matrix, vector in tensors:
+            if matrix is None and vector is None:
+                continue
+            if name == "cognify.transformer.wte" and matrix is not None:
+                rows = [list(row[:d]) for row in matrix if len(row) >= d]
+                while len(rows) < len(self._vocab):
+                    rows.append([next_gauss() * 0.02 for _ in range(d)])
+                self._wte = rows[:len(self._vocab)]
+                applied += 1
+                continue
+            if name == "cognify.transformer.wpe" and matrix is not None:
+                if len(matrix) != ctx_len or any(len(r) != d for r in matrix):
+                    continue
+                self._wpe = [list(r) for r in matrix]
+                applied += 1
+                continue
+            if name == "cognify.transformer.lnf.g" and vector is not None and len(vector) == d:
+                self._lnfg = list(vector); applied += 1; continue
+            if name == "cognify.transformer.lnf.b" and vector is not None and len(vector) == d:
+                self._lnfb = list(vector); applied += 1; continue
+
+            prefix = "cognify.transformer.l"
+            if not name.startswith(prefix):
+                continue
+            rest = name[len(prefix):]
+            dot = rest.find(".")
+            if dot < 0 or not rest[:dot].isdigit():
+                continue
+            layer = int(rest[:dot])
+            if layer < 0 or layer >= len(self._blocks):
+                continue
+            b = self._blocks[layer]
+            slot = rest[dot + 1:]
+            slots = {
+                "attn.wq": (b.wq, True), "attn.wk": (b.wk, True),
+                "attn.wv": (b.wv, True), "attn.wo": (b.wo, True),
+                "ffn.w1": (b.f1, True), "ffn.w2": (b.f2, True),
+                "attn.bq": (b.bq, False), "attn.bk": (b.bk, False),
+                "attn.bv": (b.bv, False), "attn.bo": (b.bo, False),
+                "ffn.b1": (b.bf1, False), "ffn.b2": (b.bf2, False),
+                "ln1.g": (b.ln1g, False), "ln1.b": (b.ln1b, False),
+                "ln2.g": (b.ln2g, False), "ln2.b": (b.ln2b, False),
+            }
+            if slot not in slots:
+                continue
+            target, is_matrix = slots[slot]
+            if is_matrix:
+                if matrix is None or len(matrix) != len(target) \
+                        or any(len(row) != len(target[0]) for row in matrix):
+                    continue
+                for r, row in enumerate(matrix):
+                    target[r] = list(row)
+            else:
+                if vector is None or len(vector) != len(target):
+                    continue
+                for i, v in enumerate(vector):
+                    target[i] = v
+            applied += 1
+
+        self._adam.reset()
+        return applied
+
+    @staticmethod
+    def _rng_gauss(rng: "random.Random") -> float:
+        return rng.gauss(0.0, 1.0)
 
     def evaluate(self, lines) -> "tuple[float, int]":
         """Scores lines WITHOUT touching the weights or the observation
@@ -957,7 +1126,7 @@ class TransformerLM:
         for line in lines:
             if not line or not line.strip():
                 continue
-            ids = [_BOS_ID] + [self._encode_word(w) for w in self._tokenize(line)] + [_EOS_ID]
+            ids = [_BOS_ID] + self._encode_text(line) + [_EOS_ID]
             length = len(ids)
             for st in range(length - 1):
                 max_e = min(length, st + 1 + t)
@@ -983,6 +1152,10 @@ class TransformerLM:
             "context_len": cfg.context_len, "ffn_mult": cfg.ffn_mult,
             "dropout": cfg.dropout, "learning_rate": cfg.learning_rate,
             "seed": cfg.seed, "max_vocab": cfg.max_vocab,
+            "tokenizer": int(cfg.tokenizer),
+            "byte_merges": ([[self._bpe.piece_text(left), self._bpe.piece_text(right)]
+                             for left, right in self._bpe.merges]
+                            if cfg.tokenizer == ModelTokenizer.BYTE_LEVEL else None),
             "vocab": list(self._vocab),
             "wte": self._wte, "wpe": self._wpe,
             "blocks": [{
@@ -997,6 +1170,8 @@ class TransformerLM:
             "tokens_observed": self._tokens_observed,
             "epochs_trained": self._epochs_trained,
             "last_loss": self._last_loss,
+            "byte_weights": (list(self._byte_bias)
+                             if self._byte_bias is not None else None),
         }
 
     def load_dict(self, data: dict) -> bool:
@@ -1009,8 +1184,15 @@ class TransformerLM:
                     or int(data.get("heads", cfg.heads)) != cfg.heads
                     or int(data.get("layers", cfg.layers)) != cfg.layers
                     or int(data.get("loop", 1)) != cfg.loop
-                    or int(data.get("context_len", cfg.context_len)) != cfg.context_len):
+                    or int(data.get("context_len", cfg.context_len)) != cfg.context_len
+                    or int(data.get("tokenizer", int(cfg.tokenizer))) != int(cfg.tokenizer)):
                 return False
+            if cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+                # Rebuild the byte tokenizer from the snapshot's merges.
+                pairs = ByteLevelTokenizer.merges_from_texts(data.get("byte_merges"))
+                if pairs is None:
+                    return False
+                self._bpe = ByteLevelTokenizer.from_merges(pairs)
             self._vocab = list(data["vocab"])
             self._index = {w: i for i, w in enumerate(self._vocab)}
             self._wte = [list(r) for r in data["wte"]]
@@ -1034,6 +1216,10 @@ class TransformerLM:
             self._tokens_observed = int(data.get("tokens_observed", 0))
             self._epochs_trained = int(data.get("epochs_trained", 0))
             self._last_loss = float(data.get("last_loss", 0.0))
+            stored_bias = data.get("byte_weights")
+            self._byte_bias = (list(stored_bias)
+                               if stored_bias and len(stored_bias) == len(self._vocab)
+                               else None)
             self._adam.reset()
             return True
         except (KeyError, TypeError, ValueError):
