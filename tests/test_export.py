@@ -8,7 +8,7 @@ import pytest
 from cognify import MindBuilder
 from cognify.export import ExportOptions, MindExporter
 from cognify.export.diagnostics import diagnose_gguf
-from cognify.export.exporter import (byte_encode, build_bpe_merges,
+from cognify.export.exporter import (byte_encode, learn_bpe_merges,
                                      export_gguf_llama_cpp,
                                      extract_transformer_tensors)
 from cognify.export.gguf import InvalidGgufError, read_gguf
@@ -329,22 +329,22 @@ class TestLlamaCppGguf:
         # llama.cpp's minja renders the template; verify with jinja2 (+ the
         # tojson filter minja provides but jinja2 core does not).
         template = gguf.metadata["tokenizer.chat_template"]
-        assert "assistant:" in template
+        assert "assistant thought" in template   # thinking cue (word mode: colon-less)
         jinja2 = pytest.importorskip("jinja2")
         env = jinja2.Environment()
         env.filters["tojson"] = lambda v: json.dumps(v)
         rendered = env.from_string(template).render(
             messages=[{"role": "user", "content": "hello"}])
-        assert rendered.strip().endswith("assistant: thought:")   # thinking cue by default
+        assert rendered.strip().endswith("assistant thought")   # thinking cue by default
         plain = env.from_string(template).render(
             messages=[{"role": "user", "content": "hi"}], enable_thinking=False)
-        assert plain.strip().endswith("assistant:")               # Qwen3-style kwarg drops it
+        assert plain.strip().endswith("assistant")               # Qwen3-style kwarg drops it
         with_tools = env.from_string(template).render(
             tools=[{"function": {"name": "search_web"}}],
             messages=[{"role": "system", "content": "be nice"},
                       {"role": "user", "content": "hi"}])
-        assert "tools:" in with_tools and "search_web" in with_tools
-        assert "system: be nice" in with_tools
+        assert "tools " in with_tools and "search_web" in with_tools
+        assert "system be nice<eos>" in with_tools
 
         # The manifest rides inside the template and agrees with the KV keys.
         manifest = json.loads(
@@ -367,8 +367,8 @@ class TestLlamaCppGguf:
         gguf = read_gguf(str(path))
         assert not gguf.metadata["cognify.thinking.enabled"]
         template = gguf.metadata["tokenizer.chat_template"]
-        assert "thought:" not in template                  # no cue — this mind cannot think
-        assert template.endswith("assistant:")
+        assert "thought" not in template                  # no cue — this mind cannot think
+        assert template.endswith("assistant")             # word mode: colon-less cue
         assert "cognify_manifest" in template
 
     def test_llamacpp_context_extension_by_position_interpolation(self, tmp_path):
@@ -423,7 +423,7 @@ class TestLlamaCppGguf:
         path = tmp_path / "yume-llamacpp.gguf"
         result = export_gguf_llama_cpp(mind, str(path))
 
-        assert result.tensor_count == 2 + cfg.layers * 12 + 2
+        assert result.tensor_count == 3 + cfg.layers * 12 + 2   # + untied output head
         gguf = read_gguf(str(path))
         assert gguf.metadata["general.architecture"] == "gpt2"
         assert gguf.metadata["gpt2.context_length"] == cfg.context_len
@@ -434,7 +434,7 @@ class TestLlamaCppGguf:
         assert gguf.metadata["tokenizer.ggml.model"] == "gpt2"
 
         # exactly the llama.cpp gpt2 tensor set (output head tied -> absent)
-        expected = ["token_embd.weight", "position_embd.weight"]
+        expected = ["token_embd.weight", "output.weight", "position_embd.weight"]
         for l in range(cfg.layers):
             expected += [f"blk.{l}.attn_norm.weight", f"blk.{l}.attn_norm.bias",
                          f"blk.{l}.attn_qkv.weight", f"blk.{l}.attn_qkv.bias",
@@ -445,20 +445,28 @@ class TestLlamaCppGguf:
         expected += ["output_norm.weight", "output_norm.bias"]
         assert [t.name for t in gguf.tensors] == expected
 
-        # shapes: logical, outer first — [V, D] embeddings, [3D, D] fused qkv
+        # shapes: logical, outer first — [V, D] embeddings, [3D, D] fused qkv.
+        # Word-tokenizer minds export BOTH spellings of every word (Ġ-prefixed
+        # mid-line + bare line-initial) over the same embedding rows, plus the
+        # GPT-2 BPE scaffolding (byte alphabet + intermediate merge products,
+        # zero rows) that lets llama.cpp assemble whole words from bytes.
         vocab_size = neural.vocabulary_size
-        assert gguf.tensor("token_embd.weight").shape == (vocab_size, cfg.dim)
+        tokens = gguf.metadata["tokenizer.ggml.tokens"]
+        export_vocab = len(tokens)
+        assert export_vocab >= 4 + 2 * (vocab_size - 4) + 256
+        assert gguf.tensor("token_embd.weight").shape == (export_vocab, cfg.dim)
         assert gguf.tensor("position_embd.weight").shape == (cfg.context_len, cfg.dim)
         assert gguf.tensor("blk.0.attn_qkv.weight").shape == (cfg.dim * 3, cfg.dim)
         assert gguf.tensor("blk.0.attn_qkv.bias").shape == (cfg.dim * 3,)
-        assert "output.weight" not in {t.name for t in gguf.tensors}
+        assert gguf.tensor("output.weight").shape == (export_vocab, cfg.dim)   # untied head
 
         # tokenizer: tokens count == embedding rows, specials kept verbatim,
-        # word pieces byte-unicode with a leading Ġ
-        tokens = gguf.metadata["tokenizer.ggml.tokens"]
-        assert len(tokens) == vocab_size
+        # word pieces byte-unicode with a leading Ġ, followed by their bare
+        # line-initial spelling (same embedding row, llama.cpp BPE needs both)
+        assert len(tokens) == export_vocab
         assert tokens[:4] == ["<pad>", "<unk>", "<bos>", "<eos>"]
         assert tokens[4].startswith("Ġ")
+        assert tokens[5] == tokens[4][1:]
         assert gguf.metadata["tokenizer.ggml.bos_token_id"] == 2
         assert gguf.metadata["tokenizer.ggml.eos_token_id"] == 3
         assert gguf.metadata["tokenizer.ggml.unknown_token_id"] == 1
@@ -475,10 +483,40 @@ class TestLlamaCppGguf:
             del chars[1]
         assert "".join(chars) == first_piece
 
+        # GPT-2 BPE composability: every byte of the alphabet is a piece, and
+        # every merge RESULT is a vocab piece — llama.cpp drops characters it
+        # cannot symbolize, so a missing piece silently eats prompt text.
+        piece_set = set(tokens)
+        assert len([p for p in piece_set if len(p) == 1]) >= 256, \
+            "the byte alphabet must be exported as single-char pieces"
+        for merge in merges:
+            left, right = merge.split(" ", 1)
+            assert left in piece_set and right in piece_set \
+                and (left + right) in piece_set, \
+                f"merge {merge!r} references symbols outside the exported vocab"
+
         # data intact: embeddings readable and finite
         emb = gguf.read_tensor("token_embd.weight")
-        assert len(emb) == vocab_size * cfg.dim
+        assert len(emb) == export_vocab * cfg.dim
         assert all(v == v for v in emb[:64])   # no NaNs
+
+    def test_word_mode_export_dedupes_embedding_rows(self, tmp_path):
+        """The bare + Ġ duplicate spellings must point at the SAME trained
+        embedding row — llama.cpp tokenizes line-initial words to the bare
+        piece, mid-line to the Ġ piece; only shared rows keep both forms
+        generating the same continuation."""
+        mind = self.make_mind_with_trained_transformer()
+        path = tmp_path / "dedupe.gguf"
+        export_gguf_llama_cpp(mind, str(path))
+        gguf = read_gguf(str(path))
+        neural = mind.neural_language_model
+        vocab = neural.export_vocab()
+        dim = neural.cfg.dim
+        trained = gguf.read_tensor("token_embd.weight")
+        for tid in range(4, len(vocab)):
+            g_row = trained[(4 + 2 * (tid - 4)) * dim:(4 + 2 * (tid - 4) + 1) * dim]
+            b_row = trained[(4 + 2 * (tid - 4) + 1) * dim:(4 + 2 * (tid - 4) + 2) * dim]
+            assert g_row == b_row, f"word {vocab[tid]!r}: bare and Ġ rows differ"
 
     def test_fused_qkv_matches_separate_weights(self, tmp_path):
         mind = self.make_mind_with_trained_transformer()
@@ -505,8 +543,9 @@ class TestLlamaCppGguf:
         assert byte_encode(" world", True) == "Ġworld"   # no double Ġ
         assert byte_encode("a", False) == "a"
         assert byte_encode("naïve", True) == "ĠnaÃ¯ve"   # UTF-8 bytes mapped
-        merges = build_bpe_merges(["Ġhello", "Ġhi"])
+        merges, products = learn_bpe_merges(["Ġhello", "Ġhi"])
         assert merges == ["Ġ h", "Ġh e", "Ġhe l", "Ġhel l", "Ġhell o", "Ġh i"]
+        assert products == ["Ġh", "Ġhe", "Ġhel", "Ġhell", "Ġhello", "Ġhi"]
 
     def test_bundle_includes_llamacpp_gguf(self, tmp_path):
         mind = self.make_mind_with_trained_transformer()

@@ -43,9 +43,8 @@ MAX_BUFFERED_SENTENCES = 1000
 class TransformerConfig:
     """Architecture + training knobs.
 
-    The defaults are sized for a PURE-PYTHON CPU budget and the C# mirror
-    ships the SAME numbers (dim 16 / 2 heads / 1 layer / context 12 /
-    FFN x2, auto-train 800 tokens / 3 epochs): still a real causal
+    The defaults are sized for a PURE-PYTHON CPU budget (the C# mirror
+    defaults to dim 32 / 4 heads / 2 layers): still a real causal
     transformer with attention, but small enough that a lazy training pass
     inside a cognitive cycle stays in the seconds range. Pass a bigger
     config when you have the patience — the architecture is identical.
@@ -62,7 +61,7 @@ class TransformerConfig:
     seed: int = 42
     max_vocab: int = 2048
     batch_size: int = 16
-    max_windows_per_epoch: int = 96
+    max_windows_per_epoch: int = 512
     grad_clip: float = 1.0
     # How text becomes tokens: WORD (default) normalizes and looks every word
     # up in the dictionary; BYTE_LEVEL tokenizes raw UTF-8 bytes — a straight
@@ -168,8 +167,6 @@ class TransformerLM:
         self._tokens_since_train = 0
         self._epochs_trained = 0
         self._last_loss = 0.0
-        # Per-token inference bias (byte weights; Cognify-C# parity).
-        self._byte_bias: Optional[List[float]] = None
 
         d, t, f = self.cfg.dim, self.cfg.context_len, self.cfg.dim * self.cfg.ffn_mult
         self._wte: List[List[float]] = []
@@ -194,32 +191,6 @@ class TransformerLM:
     @property
     def is_trained(self) -> bool:
         return self._epochs_trained > 0
-
-    def set_byte_weights(self, bias: Optional[List[float]]) -> None:
-        """Installs (or clears) a per-token inference bias on a BYTE_LEVEL
-        model — the 256 byte weights (+ merges) flatten onto the vocabulary;
-        specials stay at 0. Applied at prediction/generation only, never in
-        training. Mirrors the C# TransformerLM.SetByteWeights."""
-        if bias is None:
-            self._byte_bias = None
-            return
-        if self.cfg.tokenizer != ModelTokenizer.BYTE_LEVEL:
-            raise ValueError("Byte weights apply to ByteLevel tokenizer models only.")
-        if len(bias) != len(self._vocab):
-            raise ValueError(f"Byte weight vector must match the vocabulary "
-                             f"({len(self._vocab)} tokens), got {len(bias)}.")
-        self._byte_bias = list(bias)
-
-    @property
-    def byte_weights(self) -> Optional[List[float]]:
-        """The installed per-token bias (None when unset)."""
-        return list(self._byte_bias) if self._byte_bias is not None else None
-
-    def _biased_logits(self, logits: List[float]) -> List[float]:
-        if self._byte_bias is None:
-            return logits
-        return [logits[i] + (self._byte_bias[i] if i < len(self._byte_bias) else 0.0)
-                for i in range(len(logits))]
 
     @property
     def vocabulary_size(self) -> int:
@@ -373,10 +344,16 @@ class TransformerLM:
         return ids[-self.cfg.context_len:]
 
     def _pad(self, tokens: List[int]) -> List[int]:
+        """Aligns the context LEFT (content at positions 0..n-1) and fills the
+        tail with <pad> — the exact layout the training windows carry (short
+        slices of the stream zero-padded to context_len). Left-aligned content
+        matches how llama.cpp feeds prompts; the tail is hidden by causal
+        attention, so only the positions a real prompt occupies are ever read.
+        (Keeps its historical name; it no longer pads with <bos>.)"""
         t = self.cfg.context_len
         if len(tokens) >= t:
             return tokens[-t:]
-        return [_BOS_ID] * (t - len(tokens)) + list(tokens)
+        return list(tokens) + [_PAD_ID] * (t - len(tokens))
 
     # ------------------------------------------------------------------ training
     def auto_train(self) -> Optional[TransformerTrainingReport]:
@@ -402,28 +379,40 @@ class TransformerLM:
                                              self.n_params, len(self._vocab),
                                              time.time() - start)
 
-        # Training windows: EVERY contiguous subsequence of every sentence,
-        # left-padded with <bos> when shorter than the context — covering all
-        # (start, end) pairs means every layout inference can produce
-        # (prefixes, mid-sentence fragments like "sat on the", long windows,
-        # the empty all-<bos> prompt) appears in training exactly as _pad
-        # builds it.
+        # Token stream: <bos> opens it once, sentences are separated by <eos>.
+        # llama.cpp (and Mind's own runtime) feed prompts as LEFT-ALIGNED token
+        # sequences whose turns are joined with <eos>, so training windows must
+        # cross sentence boundaries and sit at positions 0..k-1. The old
+        # per-sentence, left-<bos>-padded windows only ever showed <eos> as a
+        # line-final target and content at the window's RIGHT edge — layouts
+        # llama.cpp can never produce — so exported models answered
+        # boundary-token (<eos>/<bos>) spam to any real prompt.
+        stream: List[int] = [_BOS_ID]
+        for sentence in self._buffer:
+            stream.extend(self._encode_text(sentence))
+            stream.append(_EOS_ID)
+
+        # The window set is SAMPLED ONCE — contiguous LEFT-ALIGNED slices
+        # stream[i:i+k) at positions 0..k-1 (k <= context_len), targets shifted
+        # left with the true next stream token at position k-1, positions >= k
+        # masked out of the loss. A fixed set keeps the per-epoch losses
+        # comparable (each epoch sees the same windows in a fresh order).
+        rng = random.Random(self.cfg.seed + self._epochs_trained * 7919)
+        s_len = len(stream)
+        epoch_window_count = min(self.cfg.max_windows_per_epoch, s_len - 1)
         xs: List[List[int]] = []
         ys: List[List[int]] = []
-        for sentence in self._buffer:
-            ids = [_BOS_ID] + self._encode_text(sentence) + [_EOS_ID]
-            length = len(ids)
-            for st in range(length - 1):
-                max_e = min(length, st + 1 + self.cfg.context_len)
-                for e in range(st + 1, max_e):
-                    x = self._pad(ids[st:e])
-                    y = x[1:] + [ids[e]]
-                    xs.append(x)
-                    ys.append(y)
-
-        epoch_window_count = min(len(xs), self.cfg.max_windows_per_epoch)
-        order = list(range(len(xs)))
-        rng = random.Random(self.cfg.seed + self._epochs_trained * 7919)
+        ks: List[int] = []
+        t = self.cfg.context_len
+        for _ in range(epoch_window_count):
+            i = rng.randrange(s_len - 1)
+            k = 1 + rng.randrange(min(t, s_len - i - 1))
+            x = stream[i:i + k] + [_PAD_ID] * (t - k)
+            y = x[1:k] + [stream[i + k]] + [_PAD_ID] * (t - k)
+            xs.append(x)
+            ys.append(y)
+            ks.append(k)
+        order = list(range(epoch_window_count))
         initial_loss = math.nan
         final_loss = math.nan
 
@@ -444,7 +433,8 @@ class TransformerLM:
             loss_sum, loss_n = 0.0, 0
             for start_i in range(0, epoch_window_count, self.cfg.batch_size):
                 idx = order[start_i:start_i + self.cfg.batch_size]
-                loss = self._train_batch([xs[i] for i in idx], [ys[i] for i in idx], lr)
+                loss = self._train_batch([xs[i] for i in idx], [ys[i] for i in idx],
+                                         [ks[i] for i in idx], lr)
                 if math.isnan(initial_loss):
                     initial_loss = loss
                 loss_sum += loss * len(idx)
@@ -474,16 +464,22 @@ class TransformerLM:
             final_loss, self.n_params, len(self._vocab), time.time() - start,
             learning_rates, per_epoch, stopped_early)
 
-    def _train_batch(self, xs: List[List[int]], ys: List[List[int]], lr: float) -> float:
+    def _train_batch(self, xs: List[List[int]], ys: List[List[int]],
+                     ks: List[int], lr: float) -> float:
+        """One Adam batch of sampled windows; the loss and gradients cover the
+        UNMASKED positions only (a window of content length k trains positions
+        0..k-1 — the <pad> tail holds no meaningful targets)."""
         grads = self._new_grads()
         loss_sum = 0.0
-        for x, y in zip(xs, ys):
+        for x, y, k in zip(xs, ys, ks):
             cache = self._forward(x, training=True)
             probs = cache["probs"]
             v = len(self._vocab)
             t = self.cfg.context_len
             d_logits = [[0.0] * v for _ in range(t)]
             for p in range(t):
+                if p >= k:
+                    continue        # masked: zero gradient rows stay in place
                 row = d_logits[p]
                 prow = probs[p]
                 target = y[p]
@@ -494,12 +490,13 @@ class TransformerLM:
                         loss_row -= math.log(max(prow[i], 1e-12))
                         row[i] -= 1.0
                 for i in range(v):
-                    row[i] /= t
+                    row[i] /= k
                 loss_sum += loss_row
             self._backward(cache, y, d_logits, grads)
+            loss_sum /= k
         batch = len(xs)
         self._apply_grads(grads, batch, lr)
-        return loss_sum / t / batch
+        return loss_sum / batch
 
     # ------------------------------------------------------------------ forward
     def _layer_norm(self, x: List[List[float]], g: List[float], b: List[float]):
@@ -948,9 +945,15 @@ class TransformerLM:
         count = max(1, count)
         if not self.is_trained:
             return []
-        tokens = self._pad(self._encode_context(context))
+        content = self._encode_context(context)
+        tokens = self._pad(content)
         cache = self._forward(tokens, training=False)
-        probs = self._softmax(self._biased_logits(cache["logits"][-1]))
+        # The next-token logits live at the LAST CONTENT position (the window
+        # is left-aligned; positions beyond the prompt hold <pad> and are
+        # hidden by causal attention) — the same position llama.cpp reads
+        # after a prompt of n tokens.
+        read = min(len(content), self.cfg.context_len) - 1
+        probs = self._softmax(cache["logits"][read])
         scored = [(self._token_text(i), probs[i]) for i in range(_SPECIAL_COUNT, len(self._vocab))
                   if probs[i] > 1e-9]
         scored.sort(key=lambda pair: -pair[1])
@@ -970,9 +973,11 @@ class TransformerLM:
         ids = [_BOS_ID] + encoded + [_EOS_ID]
         total, n = 0.0, 0
         for pos in range(1, len(ids)):
-            window = self._pad(ids[max(0, pos - self.cfg.context_len):pos])
+            content = ids[max(0, pos - self.cfg.context_len):pos]
+            window = self._pad(content)
             cache = self._forward(window, training=False)
-            probs = self._softmax(cache["logits"][-1])
+            # left-aligned window: the prediction lives at the last content position
+            probs = self._softmax(cache["logits"][len(content) - 1])
             total += math.log(max(probs[ids[pos]], 1e-12))
             n += 1
         return total / n if n else 0.0
@@ -995,7 +1000,9 @@ class TransformerLM:
         for _ in range(max(1, max_tokens)):
             window = self._pad(ids)
             cache = self._forward(window, training=False)
-            logits = self._biased_logits(cache["logits"][-1])
+            # left-aligned: next-token logits sit at the last content position
+            read = min(len(ids), self.cfg.context_len) - 1
+            logits = cache["logits"][read]
             m = max(logits[_EOS_ID:])
             weights = [math.exp((logits[i] - m) / max(0.05, temperature))
                        for i in range(_EOS_ID, len(self._vocab))]
@@ -1019,105 +1026,16 @@ class TransformerLM:
             return self._bpe.decode(produced)  # pieces are bytes: join them, not with spaces
         return " ".join(self._vocab[i] for i in produced)
 
-    def apply_tensors(self, tensors, pad_seed: int = 42) -> int:
-        """Writes external (already canonicalized) tensors into the live model
-        — the write half of the weight-translation pipeline. Names follow
-        :meth:`export_tensors` ("cognify.transformer.wte",
-        "cognify.transformer.l0.attn.wq", ...). Shape-compatible tensors are
-        applied in place; the token embedding table is reconciled to the
-        model's vocabulary (pad unseen rows with N(0, 0.02) noise, truncate
-        surplus); the Adam moments reset afterwards. Mirrors the C#
-        ``TransformerLM.ApplyTensors``. Returns the number applied; unknown
-        names are skipped, never guessed.
-
-        Each entry is ``(name, matrix_or_None, vector_or_None)`` with
-        matrices row-major ``[out][in]``.
-        """
-        d = self.cfg.dim
-        ctx_len = self.cfg.context_len
-        f = d * self.cfg.ffn_mult
-        rng = random.Random(pad_seed)
-        applied = 0
-
-        def next_gauss():
-            return self._rng_gauss(rng)
-
-        for name, matrix, vector in tensors:
-            if matrix is None and vector is None:
-                continue
-            if name == "cognify.transformer.wte" and matrix is not None:
-                rows = [list(row[:d]) for row in matrix if len(row) >= d]
-                while len(rows) < len(self._vocab):
-                    rows.append([next_gauss() * 0.02 for _ in range(d)])
-                self._wte = rows[:len(self._vocab)]
-                applied += 1
-                continue
-            if name == "cognify.transformer.wpe" and matrix is not None:
-                if len(matrix) != ctx_len or any(len(r) != d for r in matrix):
-                    continue
-                self._wpe = [list(r) for r in matrix]
-                applied += 1
-                continue
-            if name == "cognify.transformer.lnf.g" and vector is not None and len(vector) == d:
-                self._lnfg = list(vector); applied += 1; continue
-            if name == "cognify.transformer.lnf.b" and vector is not None and len(vector) == d:
-                self._lnfb = list(vector); applied += 1; continue
-
-            prefix = "cognify.transformer.l"
-            if not name.startswith(prefix):
-                continue
-            rest = name[len(prefix):]
-            dot = rest.find(".")
-            if dot < 0 or not rest[:dot].isdigit():
-                continue
-            layer = int(rest[:dot])
-            if layer < 0 or layer >= len(self._blocks):
-                continue
-            b = self._blocks[layer]
-            slot = rest[dot + 1:]
-            slots = {
-                "attn.wq": (b.wq, True), "attn.wk": (b.wk, True),
-                "attn.wv": (b.wv, True), "attn.wo": (b.wo, True),
-                "ffn.w1": (b.f1, True), "ffn.w2": (b.f2, True),
-                "attn.bq": (b.bq, False), "attn.bk": (b.bk, False),
-                "attn.bv": (b.bv, False), "attn.bo": (b.bo, False),
-                "ffn.b1": (b.bf1, False), "ffn.b2": (b.bf2, False),
-                "ln1.g": (b.ln1g, False), "ln1.b": (b.ln1b, False),
-                "ln2.g": (b.ln2g, False), "ln2.b": (b.ln2b, False),
-            }
-            if slot not in slots:
-                continue
-            target, is_matrix = slots[slot]
-            if is_matrix:
-                if matrix is None or len(matrix) != len(target) \
-                        or any(len(row) != len(target[0]) for row in matrix):
-                    continue
-                for r, row in enumerate(matrix):
-                    target[r] = list(row)
-            else:
-                if vector is None or len(vector) != len(target):
-                    continue
-                for i, v in enumerate(vector):
-                    target[i] = v
-            applied += 1
-
-        self._adam.reset()
-        return applied
-
-    @staticmethod
-    def _rng_gauss(rng: "random.Random") -> float:
-        return rng.gauss(0.0, 1.0)
-
     def evaluate(self, lines) -> "tuple[float, int]":
         """Scores lines WITHOUT touching the weights or the observation
         buffer — the validation half of a train/validation split. Builds the
-        same next-token windows training does (every contiguous subsequence
-        of each line, left-padded with bos) and averages the SAME
-        cross-entropy the training loop minimizes (full softmax over the
-        vocabulary, every window position) on a forward-only pass, so the
-        number is directly comparable to the deep-training report's loss.
-        Returns (mean nats/token, positions scored); the loss is NaN when
-        the model is untrained or nothing was scoreable."""
+        same next-token windows training does (left-aligned slices of a
+        <bos>…<eos> line, <pad> tail) and averages the SAME cross-entropy the
+        training loop minimizes (full softmax over the vocabulary, unmasked
+        positions only) on a forward-only pass, so the number is directly
+        comparable to the deep-training report's loss. Returns (mean
+        nats/token, positions scored); the loss is NaN when the model is
+        untrained or nothing was scoreable."""
         if not lines or not self.is_trained:
             return float("nan"), 0
         nll_sum = 0.0
@@ -1132,11 +1050,10 @@ class TransformerLM:
                 max_e = min(length, st + 1 + t)
                 for e in range(st + 1, max_e):
                     window_len = e - st
-                    pad = t - window_len
-                    x = [_BOS_ID] * pad + ids[st:e]
+                    x = ids[st:e] + [_PAD_ID] * (t - window_len)
                     probs = self._forward(x, training=False)["probs"]
-                    for p in range(t):
-                        y = x[p + 1] if p < t - 1 else ids[e]
+                    for p in range(window_len):
+                        y = x[p + 1] if p + 1 < window_len else ids[e]
                         nll_sum -= math.log(max(probs[p][y], 1e-12))
                         positions += 1
         if positions == 0:
@@ -1170,8 +1087,6 @@ class TransformerLM:
             "tokens_observed": self._tokens_observed,
             "epochs_trained": self._epochs_trained,
             "last_loss": self._last_loss,
-            "byte_weights": (list(self._byte_bias)
-                             if self._byte_bias is not None else None),
         }
 
     def load_dict(self, data: dict) -> bool:
@@ -1216,10 +1131,6 @@ class TransformerLM:
             self._tokens_observed = int(data.get("tokens_observed", 0))
             self._epochs_trained = int(data.get("epochs_trained", 0))
             self._last_loss = float(data.get("last_loss", 0.0))
-            stored_bias = data.get("byte_weights")
-            self._byte_bias = (list(stored_bias)
-                               if stored_bias and len(stored_bias) == len(self._vocab)
-                               else None)
             self._adam.reset()
             return True
         except (KeyError, TypeError, ValueError):

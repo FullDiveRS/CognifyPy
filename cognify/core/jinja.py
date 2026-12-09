@@ -1402,17 +1402,34 @@ def render(source: str, variables: Optional[Dict[str, Any]] = None, **extra: Any
 
 def cognify_chat_template(manifest_json: Optional[str] = None,
                           thinking_enabled: bool = False,
-                          tools_block: bool = True) -> str:
+                          tools_block: bool = True,
+                          word_tokenizer_mode: bool = True) -> str:
     """Cognify's own llama.cpp chat template — the format core the generator
     composes minds' templates from. The shape the GGUF exporter used to embed
     by hand: an optional capability-manifest ``set`` (renders nothing;
     extractable from llama-server's GET /props), an optional OpenAI-style
-    tools block, ``role: content`` lines, and the assistant cue — which
+    tools block, ``role content`` lines, and the assistant cue — which
     honors Qwen3's ``enable_thinking`` kwarg when the mind thinks.
     ``manifest_json=None`` (the runtime default) omits the manifest line;
     ``tools_block=False`` drops the tools branch (minds without the tools
     capability get a template that cannot even express tools).
+
+    Two mode knobs mirror what the model actually trained on:
+
+    * ``word_tokenizer_mode`` (the default — most minds tokenize words):
+      word-tokenizer minds strip ALL punctuation before training
+      (``Tokenize`` replaces every non-alphanumeric character with a
+      space), so the rendered prompt must not contain the ``':'`` a
+      colon-form template would produce — llama.cpp turns it into
+      untrained vocab fragments. Word mode renders ``role content`` and
+      the cue ``assistant thought``; byte-level minds keep the colon form.
+    * History turns are joined with the literal ``<eos>`` token text, not
+      a newline: TransformerLM's training stream separates every observed
+      line with EosId, so the rendered prompt must carry the same
+      boundary — a plain ``"\\n"`` join produces a multi-turn context the
+      exported model has never seen (it answers EOS-empty in llama.cpp).
     """
+    sep = " " if word_tokenizer_mode else ": "
     parts: List[str] = []
     if manifest_json is not None:
         # The newline after the set is source formatting only — emit it only
@@ -1421,15 +1438,19 @@ def cognify_chat_template(manifest_json: Optional[str] = None,
         parts.append("{%- set cognify_manifest = '" + manifest_json + "' %}"
                      + ("\n" if tools_block else ""))
     if tools_block:
-        parts.append("{%- if tools %}tools: {{ tools | tojson }}\n"
-                     "{% endif %}")
-    parts.append("{% for m in messages %}{{ m['role'] }}: "
-                 "{{ m['content'] }}\n{% endfor %}")
+        parts.append("{%- if tools %}tools" + sep
+                     + "{{ tools | tojson }}<eos>{% endif %}")
+    parts.append("{% for m in messages %}{{ m['role'] }}" + sep
+                 + "{{ m['content'] }}<eos>{% endfor %}")
     if thinking_enabled:
         parts.append("{%- if enable_thinking is defined and not enable_thinking %}"
-                     "assistant:{% else %}assistant: thought:{% endif %}")
+                     + ("assistant" if word_tokenizer_mode else "assistant:")
+                     + "{% else %}"
+                     + ("assistant thought" if word_tokenizer_mode
+                        else "assistant: thought:")
+                     + "{% endif %}")
     else:
-        parts.append("assistant:")
+        parts.append("assistant" if word_tokenizer_mode else "assistant:")
     return "".join(parts)
 
 
@@ -1451,16 +1472,26 @@ def generate_chat_template(mind: Any, manifest_json: Optional[str] = None) -> st
     naming the mind, its thinking switch/level/ceiling, capabilities, tools
     and description (renders nothing, extractable from GET /props next to the
     manifest), then the format core: the optional manifest ``set``, a tools
-    branch ONLY when the mind has the tools capability, ``role: content``
-    lines, and a thinking-aware assistant cue. Deterministic: the same mind
+    branch ONLY when the mind has the tools capability, ``role content``
+    lines joined with the literal ``<eos>`` token (colon form for byte-level
+    minds — what the model trained on decides), and a thinking-aware
+    assistant cue. Deterministic: the same mind
     state always produces the same template bytes. The built-in engine
     renders the result, llama.cpp's minja accepts it (comment/set/if/for are
     all in the subset), and the exporter self-verifies the render before
     writing it into the GGUF.
     """
     from .options import ThinkingCeiling, ThinkingLevel  # leaf module, safe here
+    from ..learning.byte_tokenizer import ModelTokenizer  # leaf module, safe here
 
     thinking = bool(mind.thinking_options.enabled)
+    # The template must mirror what the model actually trained on: a
+    # word-tokenizer mind consumed punctuation-stripped text, so its format
+    # core is "role content" — the byte-level tokenizer kept raw text,
+    # colons included. Minds without a live transformer default to word mode
+    # (the CognifyTokenizer.Word default the runtime builds with).
+    cfg = getattr(getattr(mind, "neural_language_model", None), "cfg", None)
+    word_mode = cfg is None or cfg.tokenizer != ModelTokenizer.BYTE_LEVEL
     capabilities = sorted(c.name for c in mind.capabilities)
     tool_names = sorted(mind.tools.names()) if mind.tools else []
     has_tools = "tool_use" in capabilities or bool(tool_names)
@@ -1476,5 +1507,6 @@ def generate_chat_template(mind: Any, manifest_json: Optional[str] = None) -> st
         f" | description={_sanitize_comment(description)}"
         " -#}")  # -#} strips the source newline: renders clean for any core
     core = cognify_chat_template(manifest_json, thinking,
-                                 tools_block=has_tools)
+                                 tools_block=has_tools,
+                                 word_tokenizer_mode=word_mode)
     return comment + "\n" + core

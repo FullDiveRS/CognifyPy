@@ -1,2 +1,1 @@
-user: hello
-assistant: thought:
+user hello<eos>assistant thought

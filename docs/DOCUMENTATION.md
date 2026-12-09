@@ -2,9 +2,9 @@
 
 **Cognify** (.NET 8) and **CognifyPy** (Python) are twin implementations of the same cognitive-architecture library: a `Mind` kernel surrounded by pluggable cognitive modules that let an AI **reason, think, learn, feel emotions, remember, pursue goals, carry a personality** — and optionally **see, hear, embed meaning, speak languages, use tools, write and analyze code, and generate media**. Both sides are behaviorally identical; every feature in this document exists in both languages unless a paragraph says otherwise.
 
-This is the complete reference: every builder call, every runtime API, the full training guide (including the training loop, byte-level tokenization and the model workshop — and how to fix degenerate output like `negotiate negotiate negotiate …`), the five capability packs (coding agent, data analytics, music, security, translation), weight import/editing/translation between GPT-2, Llama and Cognify formats, persistence, GGUF/safetensors export, serving with llama.cpp / Unsloth, and troubleshooting.
+This is the complete reference: every builder call, every runtime API, the full training guide (including the training loop and how to fix degenerate output like `negotiate negotiate negotiate …`), persistence, GGUF/safetensors export, serving with llama.cpp / Unsloth, and troubleshooting.
 
-> Companions: `README.md` (feature tour, both repos) and `docs/DOCUMENTATION.md` (this file). **Per-feature guides:** [docs/guides/README.md](guides/README.md) — 33 guides, one per feature (mechanisms, full APIs, options and defaults, gotchas). CognifyPy names use `snake_case` with identical semantics; where the two differ mechanically, both spellings are shown.
+> Companions: `README.md` (feature tour, both repos) and `docs/DOCUMENTATION.md` (this file). CognifyPy names use `snake_case` with identical semantics; where the two differ mechanically, both spellings are shown.
 
 ## Contents
 
@@ -13,9 +13,9 @@ This is the complete reference: every builder call, every runtime API, the full 
 3. [Building a mind — MindBuilder reference](#3-building-a-mind--mindbuilder-reference)
 4. [The Mind API — runtime reference](#4-the-mind-api--runtime-reference)
 5. [Capability reference](#5-capability-reference)
-6. [Training guide](#6-training-guide) — bulk training, the deep training loop, recipes, fixing gibberish, byte-level tokenization, the model workshop
+6. [Training guide](#6-training-guide) — bulk training, the deep training loop, recipes, fixing gibberish
 7. [Persistence](#7-persistence)
-8. [Export — GGUF, safetensors, tokenizer, llama.cpp](#8-export--gguf-safetensors-tokenizer-llamacpp) — incl. weight import & translation (.cogw, GPT-2 / Llama checkpoints)
+8. [Export — GGUF, safetensors, tokenizer, llama.cpp](#8-export--gguf-safetensors-tokenizer-llamacpp)
 9. [Serving a mind with llama.cpp / Unsloth](#9-serving-a-mind-with-llamacpp--unsloth)
 10. [Demos & CLI](#10-demos--cli)
 11. [Troubleshooting & FAQ](#11-troubleshooting--faq)
@@ -81,7 +81,7 @@ with MindBuilder.create("Aria") \
     mind.save("aria.db")            # snapshot restore: Mind.from_dict / load
 ```
 
-A mind runs **fully offline, in-process**: no API keys, no GPU, no external AI services. Pluggable backend interfaces let you wire real models in when you want them (§5, §8). The five capability packs wire in with `.WithCodingAgent()`, `.WithDataAnalytics()`, `.WithMusic()`, `.WithSecurity()`, `.WithTranslation()` (§5.21–5.25); byte-level tokenization is one switch inside `WithTransformer` (§6.5).
+A mind runs **fully offline, in-process**: no API keys, no GPU, no external AI services. Pluggable backend interfaces let you wire real models in when you want them (§5, §8).
 
 ---
 
@@ -104,12 +104,8 @@ stimulus (text | image | audio | video)
    |
  vision (11)         scenes -> objects, colors, captions            [WithVision]
  audio (12)          sounds -> transcription, tempo, loudness       [WithAudio]
- multilingual (13)   language detection, phrasebook translation     [WithMultilingual]
- translation (14)    phrasebook EN<->ES/FR/DE/ZH, speech commands   [WithTranslation]
+ multilingual (13)   language detection, translation                [WithMultilingual]
  embeddings (14)     semantic vectors, similarity search            [WithEmbeddings]
- coding_agent (16)   PLAN -> DRAFT -> AUDIT -> REVISE -> VERIFY     [WithCodingAgent]
- data_analytics (17) CSV/TSV stats, correlations, regression        [WithDataAnalytics]
- security (18)       defensive audits, passwords, log screening     [WithSecurity]
    |
  emotions (20)       OCC-style appraisal -> emotions, mood update
    |
@@ -124,7 +120,6 @@ stimulus (text | image | audio | video)
  thinking (50)       chain of thought; defers to perception/action modules
    |
  learning (60)       feature encoding, self-supervised valence training
- music (61)          mood -> composition -> WAV + MIDI assets       [WithMusic]
    |
  response            MindResponse (content + confidence + full trace)
 ```
@@ -152,7 +147,7 @@ Each cycle returns a `MindResponse` (Python: `Response`) with `Content`, `Confid
 
 ## 3. Building a mind — MindBuilder reference
 
-The builder is **opt-in**: a mind has exactly the modules you attach. Capabilities (19): `reasoning`, `thinking`, `learning`, `emotions`, `memory`, `goals`, `personality`, `vision`, `audio`, `embeddings`, `multilingual`, `tools`, `code`, `generation`, `coding_agent`, `data_analytics`, `music`, `security`, `translation`. Unknown capability names throw `MindConfigurationException`.
+The builder is **opt-in**: a mind has exactly the modules you attach. Capabilities: `reasoning`, `thinking`, `learning`, `emotions`, `memory`, `goals`, `personality`, `vision`, `audio`, `embeddings`, `multilingual`, `tools`, `code`, `generation`. Unknown capability names throw `MindConfigurationException`.
 
 ```csharp
 MindBuilder.Create("ExampleAI")
@@ -190,13 +185,8 @@ Python builders additionally offer `with_preset(...)`, `with_random_personality(
 | `WithTools(cfg?)` | tool registry + built-ins (clock, calculator, text-stats) |
 | `WithWebSearch(cfg?)` | `web-search` tool — **manual-only**, explicit `SearchWeb` calls |
 | `WithAutoWebFetch(cfg?)` | `web-fetch` tool (URL reader, auto-enabled flows) |
-| `WithCode(cfg?)` | code generation + static analysis (§5.19) |
+| `WithCode(cfg?)` | code generation + static analysis |
 | `WithMediaGeneration(cfg?)` | image/video specs + real WAV speech/audio synthesis |
-| `WithCodingAgent(cfg?)` | PLAN → DRAFT → AUDIT → REVISE → VERIFY code pipeline; findings + trace in the response (§5.21) |
-| `WithDataAnalytics(cfg?)` | CSV/TSV parsing, per-column stats, correlations, regression, outliers, summaries (§5.22) |
-| `WithMusic(cfg?)` | mood → composed piece rendered as real WAV + Standard MIDI File (§5.23) |
-| `WithSecurity(cfg?)` | defensive code audits, password strength, log screening (§5.24) |
-| `WithTranslation(cfg?)` | phrasebook translation EN ↔ ES/FR/DE/ZH + speech-command recognition (§5.25) |
 | `WithModule(module)` | attach any custom `ICognitiveModule` |
 | `WithPersistence(path, autoSaveEveryCycles: 0)` | SQLite store; `Build()` creates the DB immediately |
 | `WithAllModules()` / `Without(params names)` | bulk enable / strip (case-insensitive) |
@@ -247,8 +237,7 @@ Perception, action and knowledge access:
 | `mind.SemanticSimilarity(a, b)` / `mind.SemanticMemory.FindSimilar(t, topK)` | `semantic_similarity` / `semantic_memory.find_similar` | embeddings |
 | `mind.DetectLanguage(text)` / `mind.Languages.Translator` | `detect_language` / `languages.translator` | multilingual |
 | `mind.InvokeTool(name, args?)` / `mind.Tools.Registry.Register(tool)` | `invoke_tool` / `tools.registry.register` | tools |
-| `mind.SearchWeb(query)` | `search_web(query, max_results)` | web search (manual-only; reads into the best result, §5.18) |
-| `mind.ExploreUrl(url, focus?)` / `mind.ExploreWeb(url)` | `mind.explore_url(url, focus)` | site walk / single-page reader + learning (§5.18) |
+| `mind.SearchWeb(query)` | `search_web(query, max_results)` | web search (manual-only) |
 | `mind.Knowledge` (`AddRule(LogicRule)`, facts) | `knowledge` (`add_rule`) | reasoning |
 | `mind.Memory.Remember(...)` / `Recall(q)` | `memory.remember` / `memory.recall` | memory |
 | `mind.GoalSystem.AddGoal(...)` | `goal_system.add_goal` | goals |
@@ -335,13 +324,13 @@ From-scratch, dependency-free, pure C#/Python:
 | `HybridNextToken` | the blend: n-gram exactness + transformer generalization; an untrained transformer degrades gracefully to pure n-gram |
 | `AdamOptimizer` | the shared Adam implementation |
 
-`TransformerConfig` defaults (both sides, kept in lockstep): `Dim = 16`, `Heads = 2`, `Layers = 1`, `ContextLen = 12`, `FfnMult = 2`, `Loop = 1`, `Dropout = 0.1`, `LearningRate = 3e-3`, `Seed = 42`, `MaxVocab = 2048`, `BatchSize = 16`, `MaxWindowsPerEpoch = 96`, `GradClip = 1.0`. The transformer **trains lazily** — automatically once 800 new tokens (`AutoTrainTokens`) have accumulated since the last pass (`AutoTrainEpochs = 3`), or explicitly via `mind.TrainDeepModel(...)`. Weights persist in the snapshot; when trained they also export as `cognify.transformer.*` GGUF/safetensors tensors (§8).
+`TransformerConfig` defaults (both sides): `Dim = 32`, `Heads = 4`, `Layers = 2`, `ContextLen = 16`, `FfnMult = 4`, `Loop = 1`, `Dropout = 0.1`, `LearningRate = 3e-3`, `Seed = 42`, `MaxVocab = 2048`, `BatchSize = 16`, `MaxWindowsPerEpoch = 512` (Python: 96), `GradClip = 1.0`. The transformer **trains lazily** — automatically once ~600 new tokens (`AutoTrainTokens = 600`, `AutoTrainEpochs = 6`) have accumulated, or explicitly via `mind.TrainDeepModel(...)`. Weights persist in the snapshot; when trained they also export as `cognify.transformer.*` GGUF/safetensors tensors (§8).
 
 **The Loop Transformer** (`TransformerConfig.Loop`, 1–8, default 1) — weight-tied recurrent depth (Universal Transformer / ALBERT style): the block stack is applied `Loop` times per forward pass, so `Loop = 2` with `Layers = 1` runs ONE block's weights twice — the same parameter count, twice the effective depth. The model "thinks longer" per token without growing, and gradients sum over every application so looping trains exactly like a deeper stack with tied weights. Configure it through the builder (`WithTransformer` / `with_transformer`); snapshots carry it (a one-pass model refuses a looped snapshot and vice versa), and the llama.cpp export unrolls it into `Layers × Loop` physical blocks — an unrolled model computes exactly the same function, and llama.cpp has no weight tying across blocks (`gpt2.block_count` reports the unrolled count; `cognify.transformer.layers` / `cognify.transformer.loop` record the logical stack, §8).
 
 ```csharp
 var report = mind.TrainDeepModel(epochs: 20);
-Console.WriteLine(report);   // e.g. "20 epoch(s) on 96 window(s): loss 4.1 -> 1.9 (21,856 parameters, 96 words, 812 ms)"
+Console.WriteLine(report);   // "20 epoch(s) on 512 window(s): loss 4.1 -> 1.9 (21,856 parameters, 96 words, 812 ms)"
 
 var net = new DeepNet(16, [32, 32], 4, DeepActivation.GELU, DeepOutput.Softmax, dropout: 0.1);
 net.Train(X, classLabels, epochs: 100, learningRate: 0.01);
@@ -381,18 +370,6 @@ Big Five (OCEAN) traits shape processing: neuroticism amplifies negative emotion
 ### 5.13 Vision — eyes
 `mind.See(...)` (or an image/video stimulus) runs a pluggable `IVisionBackend`. The built-in `SimulatedVisionBackend` turns scene descriptions into `VisualScene`s: objects with confidences and frame positions, dominant colors, brightness, scene type (indoor/outdoor/portrait/document) and a caption. Swap in a real model via `WithVision(v => v.Backend = myBackend)`.
 
-**The imaging codec layer** (`Cognify.Imaging`, Python: `cognify.capabilities.imaging` + `jpeg_codec` + `gif_codec`) underpins everything that touches pixels — vision stimuli, generated media, tests:
-
-| Codec | Read | Write |
-|---|---|---|
-| PNG | all bit depths 1/2/4/8/16; grayscale, RGB, palette, gray+alpha, RGBA; **Adam7 interlaced** | with **adaptive filtering** — every scanline filter is tried and the one that compresses best is kept |
-| JPEG | baseline **and progressive** | export with configurable quality (baseline, 4:2:0) |
-| BMP | 1/4/8/24/32-bit | 24-bit |
-| GIF | first frame, all frames (LZW) | single image + animations (`EncodeAnimation`, delay per frame) |
-| PNM | P1–P6, ASCII and binary, maxval up to 65535 | PPM |
-
-`ImageIO.Decode(byte[])` sniffs the magic bytes and dispatches (`ImageIO.Load(path)`, `IsSupported`, `Encode(pixelBuffer, ImageFormat)`, `EncodeJpeg(buffer, quality)`); everything works on `PixelBuffer` (packed RGB with `GetPixel`/`SetPixel`, `ToGrayscale`, `Crop`). No System.Drawing, no external image library — the codecs are hand-written and shared with the media generator. Python exposes the same set as `decode_image` / `encode_image` / `encode_jpeg` / `decode_jpeg` / GIF helpers (APNG included).
-
 ### 5.14 Audio — ears
 `mind.Hear(...)` (or an audio stimulus) runs a pluggable `IAudioBackend`: classifies clips as speech/music/noise/tone, estimates duration/loudness/tempo, and produces transcriptions for speech that become the cycle's effective content. Loud sounds trigger startle (surprise). `WithAudio(a => a.Backend = myWhisperBackend)` plugs a real recognizer.
 
@@ -413,113 +390,15 @@ var result = mind.InvokeTool("weather", new Dictionary<string, string> { ["city"
 ```
 
 ### 5.18 Web search & web fetch — internet, explicit only
-The `web-search` tool carries **no trigger phrases and is excluded from auto-invocation**: the mind never goes online unprompted. The only path is explicit — `mind.SearchWeb("what is a quokka")` (Python: `mind.search_web(...)`, demo `/searchweb`). Successful searches are *learned from*: snippets become memories, clean "X is Y" sentences become facts (source "web"), text feeds the next-token model, and the query's words count as known. Failures (offline, blocked) say so cleanly and suggest teaching directly; searches retry once with a timeout. Own backend: `Tools.WebSearchBackend = myIWebSearchBackend`. `WithAutoWebFetch()` adds the URL-reading `web-fetch` tool.
-
-**Reading into pages** — search no longer stops at snippets: after a successful search the mind fetches the top-ranked pages (bounded by the exploration page budget) until one is readable **and** actually matches the query on title/text — a URL that merely contains the query word does not count. An unreadable first result gives the second one its chance; a brand-dominated first hit can no longer starve the real article of attention. The page text is remembered as `Web page: …` memories, distilled into facts and fed to the LM. Switch it off with `WithWebSearch(t => t.Exploration(e => e.Explore(false)))`.
-
-**Site and page exploration** (C# `WebExplorer`, Python `cognify.capabilities.web_fetch.WebExplorer`):
-
-| C# | Python | What it does |
-|---|---|---|
-| `mind.ExploreUrl(url, focus?)` | `mind.explore_url(url, focus)` | same-host, breadth-first site walk (`WebExplorer.ExploreSite`): follows internal links whose address or anchor text best matches the focus (plural/singular folded, so "flowers" matches a "Flower" link), bounded by the page budget; learns from every readable page |
-| `mind.ExploreWeb(url)` | — | single-page reader (complement to `SearchWeb`/`ExploreUrl`): reads one page — the readable text, not a snippet — and learns from it; accepts scheme-less URLs (`site.example/wiki/Flower`) |
-| `WebExplorationOptions` | options struct | fluent: `.Pages(n)` (default 2, clamped 1–6), `.Follow(bool)`, `.Explore(bool)`, `.Chars(n)` (default 4000, 200–20000) |
-
-Everything runs on one fetch stack (`IWebPageFetcher` + `HtmlRead`): `Mind.ExploreUrl`, `Mind.ExploreWeb`, `WebFetchTool`, `WebExploreTool` and the search exploration all share it, so a custom fetcher plugged into `Tools.WebPageFetcher` (cache, offline mirror, test fixtures) reaches every reader. `HttpWebPageFetcher` sends browser-like headers first and, when a site blocks it, retries ONCE with an honest descriptive bot UA (`CognifyBot/2.1` + project URL — the Wikimedia pattern: served where spoofed Chrome is 403'd). `WebExplorer.FetchPage(url)` / `Explore(query, url)` / `ExploreSite(startUrl, focus?)` are also usable directly, and `WebRelevance` (title ×3 / URL ×2 / text ×1 scoring with the plural/s fold) is public for custom ranking. Python: `WebExplorer.read_page` / `extract_links` / site walk, learning via `_learn_from_web_results` / `_learn_from_pages`, plus the opt-in knowledge-gap auto-lookup.
+The `web-search` tool carries **no trigger phrases and is excluded from auto-invocation**: the mind never goes online unprompted. The only path is explicit — `mind.SearchWeb("what is a quokka")` (Python: `mind.search_web(...)`, demo `/searchweb`). Successful searches are *learned from*: snippets become memories, clean "X is Y" sentences become facts (source "web"), text feeds the next-token model, and the query's words count as known. Failures (offline, blocked) say so cleanly and suggest teaching directly; searches retry once with a timeout. Own backend: `Tools.WebSearchBackend = myIWebSearchBackend`. `WithAutoWebFetch()` adds the URL-reading `web-fetch` tool (`mind.ExploreUrl(url, focus?)` / `explore_url`).
 
 ### 5.19 Code — compiler's eye
-Generation: `TemplateCodeBackend` emits scaffolds — class, function, loop, SQL query, **endpoint** — in **C#, Python, JavaScript, TypeScript or SQL** with derived identifiers and doc comments; `ICodeBackend` is pluggable for real LLM generation.
-
-- **Languages** — `CodeLanguages.Normalize` folds aliases (`c#`/`cs`, `py`, `js`/`node`, `ts`, `postgres`/`mysql`/`sqlite`/`plsql`) onto the five canonical names; `IsSupported` / `Extension` / `DisplayName` / `UsesHashComments` round it out.
-- **Compilable endpoint scaffold** — the C# endpoint emits a `public static class {Name}Endpoint` with `public static void Map(WebApplication app)` and a minimal-API `app.MapGet("/{name}", …)` returning `Results.Ok(...)`: drop it into an ASP.NET Core project and it compiles.
-- **Keyword-safe identifiers** — `TemplateCodeBackend.Identifier(suggested, description, kind, language)` derives names per language (casing conventions, filler words dropped, digit-leading names prefixed, reserved words suffixed `_`/`_data` against Python/JS/SQL keyword sets), so a generated `class class` can never happen.
-- **SQL dialects** — `SqlDialect` (Postgres, MySQL, SQLite, SQL Server/T-SQL, Oracle) with `Infer` (dialect hints from the request), per-dialect date arithmetic (`NOW() - INTERVAL`, `DATE('now')`, `DATEADD`, `SYSDATE`, `CURRENT_DATE - INTERVAL`), `TOP (n)` vs `LIMIT` vs `FETCH FIRST n ROWS ONLY` select lists and limit clauses, and keyword-safe `QuoteIdentifier` (backticks MySQL, brackets SQL Server). Choose with `WithCode(c => c.WithSqlDialect(SqlDialect.MySql))`.
-- Analysis: `CodeAnalyzer` is **string-aware** — a small scanner skips string literals and comments before any bracket/nesting/lint counting, so `"}"` inside a string no longer fakes imbalance. `CodeMetrics` reports lines/comment ratio, max nesting depth, bracket balance **plus the first unbalanced line**, complexity score, frequent tokens, language guess, TODO count, long lines, trailing-whitespace and mixed-indentation findings; `Analyze(source).Summarize()` renders it.
-- **Fence parsing** — `ExtractFencedBlocks` handles ```` ``` ````/`~~~` fences with matching-fence close rules and info strings (`FenceLanguage`); `ExtractUnfencedSnippet` rescues bare ≥3-line snippets in a known language. `mind.CodeEngine.Analyze(code).Summarize()`.
-
-Python: the same feature set lives in `cognify.capabilities.code` (`generate_scaffold` including endpoints, `SqlDialect` + `sql_since_days`/`sql_select_list`/`sql_limit_clause`/`sql_quote_identifier`, string-aware `analyze_code`, `extract_fenced_blocks`, multi-language detection).
+Generation: `TemplateCodeBackend` emits scaffolds (class, function, loop, SQL query, endpoint) in C#, Python, JavaScript or SQL with derived identifiers and doc comments; `ICodeBackend` is pluggable for real LLM generation. Analysis: `CodeAnalyzer` does real static analysis — line/comment counts, bracket balance, nesting depth, complexity score, frequent tokens, language detection; fenced markdown blocks are detected automatically. `mind.CodeEngine.Analyze(code).Summarize()`.
 
 ### 5.20 Media generation — a studio
 `MediaGenerationModule` recognizes generation intents ("generate an image of…", "create a video of… for 10 seconds", "say hello", "make a sound of…") and produces `MediaArtifact`s via a pluggable `IMediaBackend`. Images/video are deterministic specs derived from a prompt hash (same prompt = same artifact). Speech/audio is a **real, playable WAV**: 16-bit PCM, RIFF header, tone bursts per syllable with pitch variation, envelopes and click-free fades. `mind.GenerateMedia("hello world", MediaType.Speech)`; gallery via `mind.MediaGeneration.Gallery`; events via `mind.MediaGenerated`.
 
-### 5.21 Coding agent — PLAN → DRAFT → AUDIT → REVISE → VERIFY
-A self-contained code-writing pipeline (`Cognify.CodingAgent`; Python: `cognify.capabilities.coding_agent`, enabled with `enable_coding_agent()`). A request like *"write a python class for a robot"* is recognized automatically and run through five stages, each recorded in a trace the mind can show:
-
-1. **PLAN** — `DetectLanguage` (python / typescript / javascript / csharp, python by default) and `DetectTask` (class, function, script) from the natural-language request.
-2. **DRAFT** — `DraftCode` emits a clean scaffold (doc comments, `__init__`/constructor, `run`/`Main` entry) for the language + task pair.
-3. **AUDIT** — `AuditCode` runs the static checks, each finding carrying severity, line, message and a concrete `FixHint`: string/comment-aware bracket balance, debug prints left in, TODO/FIXME/XXX/HACK markers, shadowing of Python builtins (`def list(…)`), tab indentation, trailing whitespace, lines beyond `CodingAgentOptions.LongLineLimit` (default 100) and missing docstrings. Findings are severity-ranked and deduplicated (`AuditFinding(Severity, Line, Message, FixHint)`).
-4. **REVISE** — `ReviseCode` applies the safe repairs mechanically — strips trailing whitespace, converts tabs to spaces, adds a docstring stub — and returns the new source plus exactly what it applied.
-5. **VERIFY** — a Python compile gate: `VerifyPython` currently returns null in the C# build (the gate is delegated to the CognifyPy twin, which owns Python execution), so VERIFY today only lowers confidence (0.85 → 0.5) when a review stage fails; the four earlier stages carry the pipeline.
-
-```csharp
-using var dev = MindBuilder.Create("Dev").WithCodingAgent().Build();
-var reply = dev.Ask("write a python class for a robot");
-// reply.Content carries the code; the trace, findings and final source are in
-// context.Bag["coding_agent.trace" / "coding_agent.findings" / "coding_agent.code"]
-```
-
-Python: fully ported (`cognify.capabilities.coding_agent`) — and it owns the real VERIFY gate: `verify_python` compiles the draft with `compile()` and reports any syntax error, which the C# side deliberately defers here.
-
-### 5.22 Data analytics — spreadsheets in, insight out
-`Cognify.DataAnalytics` (Python: `cognify.capabilities.data_analytics`, enabled with `enable_data_analytics()`) turns pasted tables into spoken insight. `ParseTable` sniffs the delimiter (`,` `\t` `;` `|` — the best dialect wins by cell-shape consistency), handles RFC-4180-style quoted cells and extracts fenced markdown tables. `AnalyzeTable` then computes, in one call: per-column stats (`ColumnStats` — mean/median/std/min/max for numeric columns, top values for text ones), Pearson correlations for every numeric pair, a least-squares regression of the last numeric column on the first (slope, intercept, r²), z-score outliers (`FindOutliers`, `DataAnalyticsOptions.OutlierZ` default 2.5), and a frequency-keyed extractive summary (`SummarizeText`, top sentences). Everything is dependency-free and deterministic.
-
-```csharp
-using var analyst = MindBuilder.Create("Quinn").WithDataAnalytics().Build();
-var reply = analyst.Ask(@"analyze this: name,sales
-Ada,120
-Grace,135
-Linus,90");
-// spoken reply + the full analysis dict:
-// rows / columns / stats / correlations / regression / outliers
-```
-
-Python: fully ported (`parse_table`, `analyze_table`, `summarize_text`, the `DataAnalyticsCapability`).
-
-### 5.23 Music — a composer
-`Cognify.Music` (module `music`, action band) composes real music from a mood. Five moods — `happy`, `sad`, `epic`, `calm`, `energetic` — each carry scale, chord quality, progression and tempo; the prompt can refine them ("a sad slow song in D minor, 70 bpm" parses key and tempo) or extra words map onto a mood. `Compose(prompt, seed)` is deterministic per seed (the stimulus may carry one in `Metadata["seed"]`, otherwise `MusicOptions.Seed`): it builds intro / verse / chorus / outro sections from the mood's progression, walks the melody over chord tones, and layers bass and arpeggio voices.
-
-The composition is rendered two ways: `RenderWav` writes a real 16-bit mono PCM WAV at `MusicOptions.SampleRate` (22050) through per-voice additive synthesis with envelopes — playable anywhere — and `RenderMidi` writes a **Type-1 Standard MIDI File** (480 ticks/beat, tempo meta, one track per voice group) that loads into any DAW or notation tool. `Composition.Describe()` renders a human-readable program note; the WAV/MIDI bytes ride on the response like the other media artifacts.
-
-```csharp
-using var composer = MindBuilder.Create("Melody").WithMusic().Build();
-var reply = composer.Ask("compose something epic");
-// media artifacts: WAV (playable) + MIDI (editable), mood "epic", seeded
-```
-
-Python: fully ported as its own pack (`cognify.capabilities.music`: `compose`, `render_wav`, `render_midi`, the `MusicCapability`; enabled with `enable_music()`); the media capability still also synthesizes prompt-driven WAV melodies.
-
-### 5.24 Security — the defensive auditor
-`Cognify.Security` (module `security`) is **defensive only**: it audits code and logs, it never exploits anything. Three surfaces:
-
-- **Code audit** — `AuditCode(code)` runs eleven rules over the source, each a named finding with severity, line, message and a concrete fix: `SQLI-CONCAT` (SQL built by concatenation → parameterized queries), `EVAL-USE`, `SHELL-TRUE`, `OS-SYSTEM`, `PICKLE` (untrusted deserialization), `YAML-LOAD` (missing `Loader` → `safe_load`), `HARDCRED` (hardcoded credentials → secret manager), `WEAK-HASH` (MD5/SHA-1 for secrets → a slow KDF), `TLS-DISABLE` (disabled certificate verification), `XSS-DOM` (unescaped HTML sinks), `RAND-TOKEN` (non-cryptographic RNG for tokens). Severity-ranked, deduplicated; `SecurityScore(findings)` summarizes as 100 − 18/9/4 per high/medium/low finding.
-- **Password strength** — `PasswordStrength(pw)` scores length + the four character classes + Shannon entropy bits, normalizes leetspeak before checking weak fragments ("p@ssw0rd" does not pass), and returns a verdict from *very weak* to *very strong* with concrete suggestions.
-- **Log screening** — `AuditLog(text)` parses auth-style logs and flags failed-login bursts per source IP (≥ `SecurityOptions.BruteForceThreshold`, default 5 = brute force) and repeated 4xx/5xx per path (≥ 5 = a misbehaving client), returning per-IP/per-path counts plus the findings.
-
-```csharp
-using var guard = MindBuilder.Create("Sentry").WithSecurity().Build();
-var reply = guard.Ask("audit this code for security issues:\npassword = 'hunter2'");
-// spoken audit + Vulnerability records + SecurityScore
-```
-
-Python: fully ported (`cognify.capabilities.security`: `audit_code`, `password_strength`, `audit_log`, `security_score`, the `SecurityCapability`; enabled with `enable_security()`).
-
-### 5.25 Translation & speech commands — languages, streamed and spoken
-`Cognify.Translation` (module `translation`, perception band) is an offline translator with a phrase-first design and a small-vocabulary speech recognizer. Targets are English ↔ Spanish / French / German / Chinese (`ParseTarget` understands "translate X to German", aliases like `español`/`fr`/`de`/`mandarin`/`zh`).
-
-- **Phrasebook** — `Phrasebook.TranslateText(text, target)` matches 16 stored phrases longest-first (greetings, thanks, courtesy), falls back to a 20-entry word dictionary word-by-word with `[unknown]` markers, and reports honest `Coverage` in `TranslationResult(Translation, Coverage, SourceText)` — a 40%-covered translation never pretends to be complete. Unknown targets throw instead of guessing.
-- **Streaming** — `StreamTranslator(target)` feeds chunks with `Feed(chunk)` and translates each completed sentence the moment its terminator arrives (chat overlays, captions); `Flush()` drains the tail. Buffering per sentence, never per session.
-- **Speech commands** — `SpeechRecognizer` turns raw mono PCM into labels: 25 ms frames with 10 ms hop, features per frame (energy, zero-crossing rate, 8 log-spaced Goertzel tone bins), energy-VAD segmentation, then band-constrained DTW against enrolled templates. `Enroll(label, samples, rate)` registers a few spoken examples per command ("lights on"); `Transcribe(samples, rate)` returns each utterance with start/end/label/distance; `Transcript` renders them, unknown spans as `[?]`. The DTW `Threshold` (default 0.55, `TranslationOptions.RecognitionThreshold`) decides unknown vs. match; `t.Recognizer` on the builder wires a recognizer in.
-
-```csharp
-using var poly = MindBuilder.Create("Vera").WithTranslation(t => t.RecognitionThreshold = 0.5).Build();
-var reply = poly.Ask("translate good morning to spanish");   // "buenos días" (coverage reported)
-var stream = new Cognify.Translation.StreamTranslator("fr");
-foreach (var line in stream.Feed("Hello there. How are you?")) Console.WriteLine(line);
-```
-
-Python: fully ported (`cognify.capabilities.translation`: `translate_text` with coverage, `StreamTranslator`, the DTW `SpeechRecognizer`, the `TranslationCapability`; enabled with `enable_translation()`); the 11-language phrasebook in `cognify.capabilities.multilingual` remains as before, and the media capability still *generates* spoken WAV from speech intents.
-
-### 5.26 Extend it yourself
+### 5.21 Extend it yourself
 Implement `ICognitiveModule` (or derive from `CognitiveModuleBase`) and `WithModule(...)` it. Custom modules can produce responses too — earlier modules win; thinking defers to them.
 
 ---
@@ -594,9 +473,9 @@ report = mind.train_deep_model(TransformerTrainOptions(
 
 `TransformerTrainOptions.For(epochs)` (C#) builds a plain run of the given length. The plain overload `TrainDeepModel(12)` is unchanged and behaves exactly as before.
 
-**The report** (`TransformerTrainingReport`, both sides) carries `Epochs` (`epochs`), `Windows` (`windows`), `InitialLoss`/`FinalLoss` (`initial_loss`/`final_loss`), `Parameters` (`parameters`), `Vocabulary` (`vocabulary`), `Duration` (`duration`), and the loop extras `PerEpochLosses` (`per_epoch_losses`), `LearningRates` (`learning_rates`) and `StoppedEarly` (`stopped_early`) — so the report can render the full loss curve and LR schedule. `ToString()` summarizes, e.g.: `"40 epoch(s) on 96 window(s): loss 4.102 -> 0.913 (2,592 parameters, 96 words, 3,204 ms) [stopped early] "`.
+**The report** (`TransformerTrainingReport`, both sides) carries `Epochs` (`epochs`), `Windows` (`windows`), `InitialLoss`/`FinalLoss` (`initial_loss`/`final_loss`), `Parameters` (`parameters`), `Vocabulary` (`vocabulary`), `Duration` (`duration`), and the loop extras `PerEpochLosses` (`per_epoch_losses`), `LearningRates` (`learning_rates`) and `StoppedEarly` (`stopped_early`) — so the report can render the full loss curve and LR schedule. `ToString()` summarizes: `"40 epoch(s) on 512 window(s): loss 4.102 -> 0.913 (21,856 parameters, 96 words, 3,204 ms) [stopped early] "`.
 
-**Lazy auto-training** is unchanged: the transformer observes everything the mind reads and says, and trains automatically once ≥ 800 new tokens (`AutoTrainTokens`) have accumulated since the last pass (`AutoTrainEpochs = 3`). `lm.ShouldAutoTrain` / `lm.AutoTrain()` expose it; scripted or small corpora should call `TrainDeepModel` explicitly, as the automatic pass only fires on real accumulation. `lm.Observe(text)` feeds text without demanding a reply.
+**Lazy auto-training** is unchanged: the transformer observes everything the mind reads and says, and trains automatically once ≥ 600 new tokens (`AutoTrainTokens`) have accumulated since the last pass (`AutoTrainEpochs = 6`). `lm.ShouldAutoTrain` / `lm.AutoTrain()` expose it; scripted or small corpora should call `TrainDeepModel` explicitly, as the automatic pass only fires on real accumulation. `lm.Observe(text)` feeds text without demanding a reply.
 
 ### 6.3 Recipe — how to train a mind that talks
 
@@ -630,7 +509,7 @@ The fix, in order:
 
 **Never wrap `TrainFile` in a re-train loop.** Facts are deduplicated, but the language buffer is not: every pass re-feeds every line into the next-token counts, so looping `TrainFile` 20 times over-weights the corpus's most frequent bigrams 20-fold. The symptom is exactly the *"good morning is warm"* class of reply — two corpus fragments ("good morning", "…is warm") blended by raw bigram frequency, with no grammar to hold them apart. One `TrainFile` pass (with a validation split) plus `TrainDeepModel` epochs is the whole training recipe; if you want more language exposure, add more corpus lines, not more passes over the same lines. The runtime's own generation now carries the same defenses the serve flags give llama.cpp: sampling includes the end token (a finished sentence can end itself instead of running to the token cap) and a no-triple guard re-samples any word that would land three times in a row.
 
-**Hyperparameter starting points** (the tiny default transformer: 16-dim, 1 layer, 12-token context):
+**Hyperparameter starting points** (the tiny default transformer: 32-dim, 2 layers, 16-token context):
 
 | Setting | Recommended | Why |
 |---|---|---|
@@ -649,52 +528,6 @@ The fix, in order:
 3. `TrainDeepModel(TransformerTrainOptions { … })` until the loss curve flattens.
 4. Sanity-check: `mind.Ask("hello")`, `mind.PredictNext("good", 3)`, a couple of taught questions.
 5. Export (`MindExporter.ExportGgufForLlamaCpp`, §8) and re-check the served model.
-
-### 6.5 Byte-level tokenization — no more out-of-vocabulary
-
-The transformer is word-level by default: unseen words become `<unk>`. **Byte-level mode removes the problem at the root** — every UTF-8 byte is a token, so nothing can ever be out of vocabulary, and a trained BPE merges frequent byte sequences back into compact pieces.
-
-```csharp
-using var mind = MindBuilder.Create("Bitty")
-    .WithMemory()
-    .WithTransformer(c => c with { Tokenizer = ModelTokenizer.ByteLevel })  // ← the one switch
-    .Build();
-```
-
-Python: `with_transformer(lambda cfg: replace(cfg, tokenizer=ModelTokenizer.BYTE_LEVEL))` (`ModelTokenizer` is an `IntEnum` in `cognify.learning.byte_tokenizer`; `WORD = 0`, `BYTE_LEVEL = 1`).
-
-**The token space is fixed at build time** (both twins): ids 0–3 are the specials `<pad> <unk> <bos> <eos>`, ids 4–259 are the 256 raw bytes (id = byte + 4), ids 260+ are learned merge pieces. `Observe` never grows the vocabulary in this mode — what you see at init is what the model keeps, which is exactly what makes snapshots and exports stable.
-
-**Training the tokenizer** — `ByteLevelTokenizer.Train(corpus, mergeCount: 256)` (Python: `ByteLevelTokenizer.train(corpus, merge_count=256)`) is a real byte-level BPE trainer: repeatedly count adjacent piece pairs in the corpus, merge the most frequent (deterministic tie-break), until the merge budget is spent; with zero merges it degrades losslessly to raw bytes. `Encode` is greedy lowest-rank BPE; `Decode` skips specials; every piece exposes its bytes (`PieceBytes` / `PieceText`, GPT-2-style byte↔printable mapping via `ByteMapper` so any byte round-trips through JSON). The tokenizer persists inside the model snapshot (`LmDto.Tokenizer` + `LmDto.ByteMerges`) and travels through checkpoints (§6.6) and the tokenizer-file export (§8).
-
-**Tokenizer files** — `ByteLevelTokenizer.Save(path)` / `.Load(path)` (Python: `save` / `load`) write a small JSON document tagged `cognify.byte-bpe` version 1 (specials + merge list as byte↔unicode text pairs); loading refuses unknown pieces rather than guessing. For Hugging Face tooling, §8's `WriteByteLevel` export writes the same tokenizer as a standard `tokenizer.json`.
-
-When to use it: byte-level costs some sequence length (text expands into pieces), so the word model stays a good default for tiny vocabularies and fixed corpora; byte-level wins when the mind must read *anything* (user input, URLs, code) without `<unk>` holes.
-
-### 6.6 The model workshop — ModelLab (C#)
-
-`Cognify.Learning.ModelLab` is the workbench for training, extending and checkpointing a transformer **outside the Mind** — with feature heads and byte-editable weights. (Python: `cognify.learning.model_lab` — fully ported, including checkpoint architecture restore.)
-
-```csharp
-using Cognify.Learning;
-
-var lab = new ModelLab(new TransformerConfig { Dim = 48, Layers = 3, ContextLen = 24 });
-lab.Train(corpusLines, new TransformerTrainOptions { Epochs = 40 });     // full passes
-var ft = lab.FineTune(newCorpusLines, epochs: 2, lrScale: 0.3);           // reduced LR + early stop
-Console.WriteLine(lab.Evaluate(heldOutLines).Loss);                       // validation loss
-
-// graft a NEW capability onto the trained model without touching its weights:
-lab.AttachFeature("sentiment", samples, labels: ["positive", "negative"]);
-var (label, probs) = lab.PredictFeature("sentiment", "I loved every minute");
-```
-
-- **`Train` / `FineTune` / `Evaluate`** — full training passes; `FineTune` continues at a reduced learning rate (`lrScale`, default 0.3, with decay and early stopping after 2 stagnant epochs) so new material blends in instead of overwriting; `Evaluate` scores held-out lines (cross-entropy, nats/token). A `FineTuneReport` records epochs, losses and whether anything improved.
-- **Feature heads** — `AttachFeature(name, samples, labels)` trains a `FeatureHead` (softmax regression over the model's own mean token embedding — `EmbedText`) and grafts it on; `PredictFeature` classifies with per-label probabilities. Re-attaching a name replaces it; heads persist in checkpoints and export as tensors (`ExportFeatureTensors`, §8). The base weights are never modified.
-- **Byte weights** — `lab.SetByteWeights(table)` / `lab.ByteWeightTable()` install a per-byte inference bias (a `ByteWeightTable` of 256 double weights flattened onto the vocabulary at prediction time) without touching trained weights; specials stay 0. One byte nudges how strongly a single character pulls the next-token choice — persisted in snapshots (`LmDto.ByteWeights`) and checkpoints.
-- **Checkpoints** — `lab.Checkpoint(path)` writes ONE JSON file tagged `cognify-model-lab` version 1: the full serialized model (architecture config, vocabulary or byte merges, weights, training stats), all feature heads and the byte-weight table. `lab.Restore(path)` returns false on anything invalid — and restores the checkpoint's OWN architecture, building a fresh model from the snapshot config when the lab's current one doesn't match.
-- **Weight I/O** — `lab.Weights()` snapshots the model into a `WeightStore` and `lab.ApplyWeights(store)` writes edits back (`WeightBridge`, §8); `Stats()` reports parameters, vocabulary and training history.
-
-The lab shares `TransformerLM` with the Mind, so a workshop-trained model (`FromSnapshot` / `TryRestore`) can be handed to a mind and a mind's model can be snapshotted into the lab — same weights, same tokenizer, same file formats.
 
 ---
 
@@ -741,33 +574,6 @@ Export APIs take a **file** path; an existing directory target writes the file i
 
 **Diagnosing any GGUF** — `GgufDiagnostics.Inspect(path)` (Python: `cognify.export.diagnostics`) parses GGUF v2/v3 — including files from other tools — and reports which quantization types it actually contains against llama.cpp's ggml type table, plus a verdict and next steps. If a GGUF refuses to load with "tensor layout does not match this build's quantization types", the file carries quant types newer than the installed build (dynamic quants from publisher forks, MXFP4) — pick another quant, use the named build, or re-quantize an F32 source with `llama-quantize`.
 
-**Weight import, editing and translation** (`Cognify.Learning.WeightIO`; Python: `cognify.learning.weight_io` — fully ported) — the reading complement to the exporters above; everything lands in `WeightTensor(name, shape, double[] data)` records:
-
-| Source | Reader | Coverage |
-|---|---|---|
-| safetensors | `SafetensorsReader.Load(byte[])` | F64/F32/F16/**BF16 (widens to F32)**/I64/I32/I16/I8/U8/BOOL |
-| NumPy | `NumpyIo` | `.npy` v1/v2 headers, C **or Fortran** order, little/big endian, float16/32/64 + all int/uint/bool codes; `.npz` zip archives; writes float32 `.npy`/`.npz` |
-| GGUF | `GgufWeights.Load(byte[])` | F32, F16, **Q8_0 (block-dequantized)**; other quants throw honestly. The path-based `Cognify.Export.GgufReader` remains the export-diagnostics reader |
-
-**`WeightStore`** is the byte-addressable container: every tensor lives in one little-endian float32 buffer, editable per weight (`Set(name, flatIndex, value)` / `AddWeight(…, delta)`) or **per raw byte** (`GetByte`/`SetByte` — bytes 4i..4i+3 belong to weight i, so a single byte patch rewires the mantissa of one weight). `ToBytes()`/`FromBytes()` serialize the whole store to the compact **`.cogw` binary** (magic `COGW`, version 1, per-tensor name + shape + raw float32). The companion `ByteWeightTable` holds one modifiable weight per byte value 0–255 (`Assign`/`Add`/`Get`/`Scale`/`Zero`, JSON round-trip) and feeds `TransformerLM.SetByteWeights` — the per-byte inference bias from §6.6.
-
-**External checkpoint translation** — `ExternalWeightTranslator.Translate(model, tensors, sourceFormat)` walks a foreign checkpoint's tensors into a live `TransformerLM`:
-
-- **GPT-2 AND Llama-style name aliases** — `transformer.wte.weight` / `model.embed_tokens.weight` → the embedding; `h.N.attn.c_attn` / `layers.N.self_attn.q_proj`-family → block tensors; `ln_f.*` / `model.norm.weight` → the final norm.
-- **Orientation fixes** — GPT-2's `Conv1D` `[in, out]` tensors are transposed; the **fused QKV** `attn.c_attn.weight` `[d, 3d]` is split into `wq`/`wk`/`wv` (bias in thirds).
-- **Vocabulary reconciliation** — checkpoint embedding rows are padded with small N(0, 0.02) noise or truncated to the model's vocabulary; `ApplyTensors` performs the shape-checked write and resets Adam on success.
-- **Never guesses** — unrecognized names are skipped and REPORTED: `TranslateReport` carries `Matched`, `PaddedRows`, `TruncatedRows`, `ResizedDims`, `Skipped` and `Notes`, with `Summary()` for logs.
-
-```csharp
-var tensors = new SafetensorsReader().Load(File.ReadAllBytes("checkpoint.safetensors"));
-var report = ExternalWeightTranslator.Translate(model, tensors, "safetensors");
-Console.WriteLine(report.Summary());   // "matched 198 tensor(s), padded 0, truncated 0, skipped 4: ..."
-```
-
-`WeightBridge.ModelToWeightStore(model)` / `WeightBridge.ApplyWeightStore(model, store)` round-trip a live model through a `WeightStore` (the same path `ModelLab.Weights()` / `ApplyWeights` use, §6.6).
-
-**Tokenizer files** — byte-level mode extends the tokenizer export: `TokenizerExporter.WriteByteLevel(directory, tokenizer, mindName)` writes four files — `cognify_tokenizer.json` (the native `cognify.byte-bpe` document), `tokenizer.json` (**HF ByteLevel** pre-tokenizer + BPE model), `vocab.json` and `special_tokens_map.json` — loadable by Hugging Face tooling as-is. Drive it with `ExportOptions`: `ByteLevelTokenizer = true` trains the BPE on the mind's own corpus (`ByteMerges`, default 256), and `TokenizerFile` reuses an existing tokenizer file so a workshop model and its export stay byte-identical. Word mode is unchanged (`Write` emits the HF WordPiece `tokenizer.json` + `vocab.json` + `special_tokens_map.json`). Python: `cognify.export.tokenizer.write_byte_level` + `build_bpe_merges`.
-
 What each format carries:
 
 | File | Contents |
@@ -775,7 +581,7 @@ What each format carries:
 | `*.gguf` | GGUF v3, custom `cognify` architecture: llama.cpp-style metadata + F32 tensors `cognify.net.*` (micro-net) + RL `cognify.rl.*` +, when trained, the transformer's `cognify.transformer.*`. Spec-compliant (gguf-py / llama-quantize read it) but not runnable by llama.cpp (no graph for it) |
 | `*-llamacpp.gguf` | Runnable `gpt2` GGUF of the trained transformer — **the file for llama.cpp / Unsloth / llama-cpp-python** |
 | `*.safetensors` | The same tensors in HF format (`safetensors.numpy.load_file`) |
-| `tokenizer/tokenizer.json` | HF tokenizer from the mind's own corpus — WordPiece (word mode) or ByteLevel BPE (`ExportOptions.ByteLevelTokenizer`), specials `[PAD] [UNK] [BOS] [EOS]` (+ `[MASK]` in WordPiece mode) |
+| `tokenizer/tokenizer.json` | HF WordPiece tokenizer from the mind's own corpus, `[PAD] [UNK] [BOS] [EOS] [MASK]` specials |
 | `train_config.json` | llama.cpp finetune-style hyperparameters |
 | `finetune.sh` / `quantize.sh` | Ready-to-run `llama-finetune` (LoRA) and `llama-quantize` → Q4_K_M / Q5_K_M / Q8_0 pipelines |
 | `training_data.txt` / `val_data.txt` | The mind's corpus, ~90/10 split |
@@ -940,7 +746,7 @@ You pointed the exporter at a directory it cannot write. Export APIs accept a fi
 Those are runtime modules, not weights. Metadata + chat template declare them (so UIs gray them out); execution needs the Cognify runtime or an agent harness around the server (§9).
 
 **"My training run's loss explodes / is NaN."**
-Check `Decay` — it multiplies the LR every epoch. `Decay = 90` means LR × 90 per epoch. Use `0.9`–`0.95`. Also lower `LearningRate` (0.1 is very hot for a 16-dim model; 0.03 is plenty).
+Check `Decay` — it multiplies the LR every epoch. `Decay = 90` means LR × 90 per epoch. Use `0.9`–`0.95`. Also lower `LearningRate` (0.1 is very hot for a 32-dim model; 0.03 is plenty).
 
 **"Early stopping fires immediately."**
 `MinDelta` is in nats/token: `1e-2` is enormous for a tiny model whose loss improves by less than that per epoch late in training. Use `1e-4`.
@@ -968,39 +774,13 @@ Cognify/                       CognifyPy/
 │   ├── Multilingual/          # detection, phrasebook      └── demo.py / cli.py / __main__.py
 │   ├── Tools/                 # registry, calculator
 │   ├── Code/                  # generation, analysis       tests/            pytest suite (mirrors the xUnit set)
-│   ├── Imaging/               # PNG/JPEG/BMP/GIF/PNM codecs
 │   ├── Generation/            # media, WAV synthesis
 │   ├── Export/                # GGUF/safetensors/llama.cpp
-│   ├── CodingAgent/           # plan→draft→audit→revise→verify
-│   ├── DataAnalytics/         # CSV stats, correlations, regression
-│   ├── Music/                 # composition, WAV + MIDI
-│   ├── Security/              # defensive audits, passwords, logs
-│   ├── Translation/           # phrasebook, stream translator, speech commands
 │   └── Persistence/           # SQLite store
 ├── demo/Cognify.Demo          # showcase
 ├── demo/Cognify.Yume          # Yume walkthrough
-└── tests/Cognify.Tests/       # 51 files, 791 tests
+└── tests/Cognify.Tests/       # 518 xUnit tests
 ```
 
-Both suites stay green on every change (C# `dotnet test` — **791 tests** across 51 files; Python `pytest` — **768 test functions** across 39 files plus the shared `tests/templates` + `tests/goldens` chat-template fixtures both suites must reproduce byte-for-byte). The twins are behavioral mirrors with matching names, defaults and reports. The capability packs and the model workshop/weight layer landed in CognifyPy in the parity round — everything marked ✅ below behaves identically on both sides, and this table stays the honest map:
-
-| Feature area | Cognify (C#) | CognifyPy |
-|---|---|---|
-| Core mind: thinking, reasoning, emotions, memory, goals, personality, gender | ✅ | ✅ |
-| TransformerLM (Loop depth, GPT-style init, lazy auto-train) | ✅ | ✅ |
-| Byte-level tokenizer, trainable BPE, HF tokenizer-file export | ✅ | ✅ |
-| GGUF / safetensors / llama.cpp export, built-in Jinja chat templates | ✅ | ✅ |
-| Imaging codecs (PNG adaptive filters, JPEG, BMP, PNM, GIF) | ✅ | ✅ |
-| Media: WAV synthesis, AVI/GIF video | ✅ | ✅ |
-| Code scaffolds, SQL dialects, TypeScript, string-aware analyzer, fence parsing | ✅ | ✅ |
-| Web search + site/page exploration + search-into-results | ✅ | ✅ (same behavior, different names) |
-| Model workshop — ModelLab, feature heads, checkpoints, byte weights (§6.6) | ✅ | ✅ (`cognify/learning/model_lab.py`) |
-| Weight I/O — safetensors/NumPy/GGUF readers, `.cogw`, GPT-2/Llama translation (§8) | ✅ | ✅ (`cognify/learning/weight_io.py`; the path-based GGUF reader/diagnostics also remain) |
-| Coding agent / data analytics / security packs (§5.21–5.24) | ✅ | ✅ (`cognify/capabilities/…`; the Py coding agent owns the real `compile()` VERIFY gate) |
-| Translation pack — phrasebook → ES/FR/DE/ZH, StreamTranslator, DTW speech commands (§5.25) | ✅ | ✅ (`cognify/capabilities/translation.py`; the 11-language phrasebook also remains) |
-| Music pack — five moods, sections, WAV + MIDI (§5.23) | ✅ | ✅ (`cognify/capabilities/music.py`) |
-| Mind conveniences — `Observe`/`observe`, `Stats()`/`stats()`, `See`/`see`, `Hear`/`hear`, `ExploreWeb`/`explore_web` | ✅ | ✅ |
-| Built-in tools — clock, calculator, text-stats, random-number, unit-convert (+ ManualOnly web trio) | ✅ | ✅ (same five local built-ins; names differ slightly, e.g. `text-stats` vs `text stats`) |
-
-Determinism is seeded (`Seed = 42`); the only C# dependency is `Microsoft.Data.Sqlite`; CognifyPy uses the standard library only (zero runtime dependencies). License: MIT.
+Both suites stay green on every change (C# `dotnet test` — 518 tests; Python `pytest`). CognifyPy is the behavioral mirror: features land on both sides with matching names, defaults and reports. Determinism is seeded (`Seed = 42`); the only C# dependency is `Microsoft.Data.Sqlite`; CognifyPy uses the standard library only. License: MIT.
 
