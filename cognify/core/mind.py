@@ -545,8 +545,7 @@ class Mind:
         # but only when the mind has nothing confident to say (knowledge
         # wins over blurting).
         impulse = ctx.scratch.get("impulse")
-        if (impulse and (ctx.answer is None or ctx.answer.confidence < 0.65)
-                and self.composer.headline_percept(ctx) is None):
+        if impulse and (ctx.answer is None or ctx.answer.confidence < 0.65):
             response = self.composer.compose_impulse(ctx, impulse)
             # Credit the impulse choice so learning can shape how often the
             # mind gives in to the surge.
@@ -600,27 +599,6 @@ class Mind:
 
     def observe(self, text: str) -> Response:
         return self.process(Stimulus.text(text))
-
-    def see(self, description: str, intensity: float = 0.6,
-            data: Optional[bytes] = None, **meta: Any) -> Response:
-        """Looks at something through the vision capability — the Python twin
-        of the C# mind's See(). Pass PNG bytes (``data=...``) for real pixel
-        analysis; a bare description is registered as plain text (the honest
-        fallback when there is nothing to decode)."""
-        meta.setdefault("kind", "image")
-        modality = Modality.IMAGE if data is not None else Modality.TEXT
-        return self.process(Stimulus(text=description, modality=modality,
-                                     data=data, salience=intensity, meta=meta))
-
-    def hear(self, content: str, intensity: float = 0.6,
-             data: Optional[bytes] = None, **meta: Any) -> Response:
-        """Listens to something through the audio capability — the Python
-        twin of the C# mind's Hear(). Pass WAV bytes (``data=...``) for real
-        waveform analysis; a bare description is registered as plain text."""
-        meta.setdefault("kind", "audio")
-        modality = Modality.AUDIO if data is not None else Modality.TEXT
-        return self.process(Stimulus(text=content, modality=modality,
-                                     data=data, salience=intensity, meta=meta))
 
     def teach(self, text: str) -> List[Fact]:
         """Explicitly parse + store facts; returns what was learned."""
@@ -799,35 +777,6 @@ class Mind:
         self.events.emit("web_search", self.cycle_count, query=query[:80],
                          results=len(results))
         return "\n".join(lines)
-
-    def explore_web(self, url: str) -> str:
-        """Reads ONE page (no link following) and learns from it — the Python
-        twin of the C# mind's ExploreWeb. Accepts scheme-less urls like
-        ``example.com/wiki/Flower``. Manual by nature: only a caller runs it."""
-        from ..capabilities.web_fetch import WebExplorer
-        from ..capabilities.web_search import WebSearchError, WebSearchFailure
-        target = (url or "").strip()
-        if not target:
-            return "No web url given. Usage: /read <url>."
-        if "://" not in target:
-            target = "https://" + target
-        explorer = WebExplorer(max_pages=1)
-        try:
-            pages = explorer.explore(target, None)
-        except WebSearchError as exc:
-            advice = (WebSearchFailure.OFFLINE == exc.reason and
-                      "Reading a page needs an internet connection — check "
-                      "the network and try again." or
-                      "That address did not look like a readable web page. "
-                      "Try another url.")
-            return f"I could not read {target}: {exc}. {advice}"
-        if not pages:
-            return (f"I could not read anything at {target} — the site "
-                    "refused or the page had no readable text.")
-        self._learn_from_pages(pages, None)
-        page = pages[0]
-        host = urllib.parse.urlparse(page.url).netloc if page.url else ""
-        return (f'I read "{page.title}" ({host}):\n {page.excerpt(400)}')
 
     def explore_url(self, url: str, focus: Optional[str] = None,
                     max_pages: Optional[int] = None) -> str:
@@ -1116,6 +1065,32 @@ class Mind:
         self.language_model.observe(text)
         self.neural_language_model.observe(text)
         self.neural_language_model.auto_train()
+
+    def observe_dialogue(self, user: str, thought: "str | None", answer: str,
+                         effort: "str | None" = None) -> None:
+        """Observes one structured dialogue turn — the chat shape the
+        exported chat template and llama.cpp actually produce: user turn,
+        optional ``effort <level>`` line, ``assistant thought`` cue with the
+        think markers around ``thought``, then the answer. The neural model
+        keeps the turn CONTIGUOUS (one training block, see
+        :meth:`TransformerLM.observe_dialogue`) so windows can cover the
+        full arc and generation learns to close the thought before
+        speaking; the n-gram model sees the same turn as flat lines. Pass a
+        None ``thought`` to train the direct-answer arc
+        (``enable_thinking=false``). Word-tokenizer minds only. This is how
+        a mind prepared for GGUF export should absorb its chat corpus — see
+        :func:`cognify.core.effort_training.generate_arcs` for ready-made
+        effort-laddered arcs."""
+        self.language_model.observe(f"user {user}")
+        if effort and effort.strip():
+            self.language_model.observe(f"effort {effort}")
+        if not thought or not thought.strip():
+            self.language_model.observe(f"assistant {answer}")
+        else:
+            self.language_model.observe(f"assistant thought {thought}")
+            self.language_model.observe(f"assistant {answer}")
+        self.neural_language_model.observe_dialogue(user, thought, answer, effort)
+        self.neural_language_model.auto_train()  # no-op until should_auto_train
 
     def predict_next(self, context: str, count: int = 5) -> List["TokenPrediction"]:
         """Next-token prediction: what would the mind say AFTER these words?

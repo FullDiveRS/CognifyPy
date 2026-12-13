@@ -37,7 +37,7 @@ from .diagnostics import diagnose_gguf
 from .safetensors import (SafetensorsExportResult, SafetensorsWriter, distribute,
                           index_filename, shard_filename)
 from . import tokenizer as tokenizer_export
-from ..learning.byte_tokenizer import ByteLevelTokenizer
+from ..learning.byte_tokenizer import ByteLevelTokenizer, ModelTokenizer
 from . import llamacpp
 from .options import ExportOptions
 from ..core.jinja import (TEMPLATE_GENERATOR, cognify_chat_template,
@@ -155,6 +155,36 @@ def _budget_ladder(options: Any) -> Dict[str, int]:
             for m in order[:order.index(top) + 1]}
 
 
+def _build_clamped_reasoning(mind: "Mind") -> Dict[str, Any]:
+    """The reasoning block of the exported manifest, with its effort ladder
+    clamped into the THINKING ladder.
+
+    Unsloth Studio scans the TEMPLATE TEXT for quoted level names and unions
+    every ladder it finds; a reasoning ceiling ABOVE the thinking ceiling
+    would advertise rungs the exported model cannot honor (the GGUF holds
+    frozen weights — the runtime reasoning loop does not ship). Lower
+    reasoning ceilings stay honest (a subset union-adds nothing), and the
+    current level is clamped the same way so it never quotes a rung outside
+    the thinking ladder."""
+    thinking_levels = _effort_levels(mind.thinking_options.ceiling)
+    reasoning_levels = [level for level in _effort_levels(mind.reasoning_options.ceiling)
+                        if level in thinking_levels]
+    current = effort_name(mind.reasoning_options.level)
+    if current not in thinking_levels:
+        current = thinking_levels[-1]
+    return {
+        "enabled": bool(mind.flags.get("reasoning", True)
+                        and mind.reasoning_options.enabled),
+        "level": current,
+        "ceiling": ReasoningCeiling.parse(mind.reasoning_options.ceiling).value,
+        "levels": reasoning_levels,
+        "budget": mind.reasoning_options.tokens_for(mind.reasoning_options.level),
+        "budgets": {level: budget
+                    for level, budget in _budget_ladder(mind.reasoning_options).items()
+                    if level in thinking_levels},
+    }
+
+
 class SamplingProfile(NamedTuple):
     """A serving-stack sampling profile shipped as GGUF metadata
     (``cognify.sampling.*``)."""
@@ -189,13 +219,30 @@ def sampling_for(vocab_size: int) -> SamplingProfile:
     return SamplingProfile(0.8, 0.9, 40, 1.10, 512)
 
 
-def _verify_generated_template(template: str, thinking_enabled: bool) -> None:
+def _verify_generated_template(template: str, thinking_enabled: bool,
+                               word_tokenizer_mode: bool = True) -> None:
     """Export self-verification: the GENERATED chat template must render the
     mind's own format through the built-in engine byte-exactly before it is
     written into a GGUF — a manifest `set` or provenance comment that leaks
-    into the render, or a broken tools/thinking branch, aborts the export."""
-    expected = ("user: hello\nassistant: thought:" if thinking_enabled
-                else "user: hello\nassistant:")
+    into the render, or a broken tools/thinking branch, aborts the export.
+    Thinking-enabled templates are additionally rendered with every
+    ``reasoning_effort`` level (the cue must emit the effort line before
+    itself, then the cue with the think-open marker llama.cpp needs to keep
+    generating until the answer) and with ``enable_thinking=false`` (the
+    plain cue, no effort line, no think marker) — the same triggers Unsloth
+    Studio's template scan keys on. ``word_tokenizer_mode`` mirrors what the
+    model trained on: word-tokenizer minds strip punctuation, so the
+    expected render is colon-less and joined with the literal <eos> token
+    text (the training stream's boundary). Word-mode minds end the cue with
+    ``<think>`` — the marker observe_dialogue trains as a vocabulary token;
+    byte-mode minds keep the colon-less plain cue."""
+    think_mark = "<think>" if word_tokenizer_mode else ""
+    if word_tokenizer_mode:
+        expected = ("user hello<eos>assistant thought" + think_mark
+                    if thinking_enabled else "user hello<eos>assistant")
+    else:
+        expected = ("user: hello<eos>assistant: thought:" if thinking_enabled
+                    else "user: hello<eos>assistant:")
     rendered = render(template, {"messages": [{"role": "user",
                                                "content": "hello"}]})
     if rendered != expected:
@@ -203,14 +250,45 @@ def _verify_generated_template(template: str, thinking_enabled: bool) -> None:
             "generated chat template failed export self-verification: "
             f"expected {expected!r}, got {rendered!r}")
 
+    if not thinking_enabled:
+        return
+    # The effort selector: every rung the cue can name renders the effort
+    # line ahead of the cue (both Studio trigger strings fire), and the
+    # Qwen3-style off switch yields the plain cue with no effort line.
+    sep = " " if word_tokenizer_mode else ": "
+    cue = ("assistant thought" + think_mark) if word_tokenizer_mode \
+        else "assistant: thought:"
+    for level in ("low", "medium", "high", "xhigh", "max"):
+        effort_render = render(template, {"messages": [
+            {"role": "user", "content": "hello"}], "reasoning_effort": level})
+        expected_effort = (f"user{sep}hello<eos>effort{sep}{level}<eos>{cue}"
+                           if not word_tokenizer_mode else
+                           f"user hello<eos>effort {level}<eos>assistant thought{think_mark}")
+        if effort_render != expected_effort:
+            raise RuntimeError(
+                "generated chat template failed effort self-verification: "
+                f"expected {expected_effort!r}, got {effort_render!r}")
+    off_render = render(template, {"messages": [
+        {"role": "user", "content": "hello"}],
+        "enable_thinking": False, "reasoning_effort": "max"})
+    expected_off = ("user hello<eos>assistant" if word_tokenizer_mode
+                    else "user: hello<eos>assistant:")
+    if off_render != expected_off or "effort" in off_render:
+        raise RuntimeError(
+            "generated chat template failed enable_thinking=false "
+            f"self-verification: expected {expected_off!r}, got {off_render!r}")
 
-def _chat_template(manifest_json: str, thinking_enabled: bool) -> str:
+
+def _chat_template(manifest_json: str, thinking_enabled: bool,
+                   word_tokenizer_mode: bool = True) -> str:
     """The mind's llama.cpp chat template, straight from the shared emitter
     in :mod:`cognify.core.jinja` (the built-in engine renders it too — same
     module, so exported file and runtime format cannot drift). The capability
     manifest rides as a Jinja `set` (no render output, extractable from
-    /props); thinking minds honor Qwen3's ``enable_thinking`` kwarg."""
-    return cognify_chat_template(manifest_json, thinking_enabled)
+    /props); thinking minds honor Qwen3's ``enable_thinking`` kwarg; word
+    mode renders the colon-less format punctuation-stripped training saw."""
+    return cognify_chat_template(manifest_json, thinking_enabled,
+                                 word_tokenizer_mode=word_tokenizer_mode)
 
 _SPECIAL_TOKENS = ("<pad>", "<unk>", "<bos>", "<eos>")
 
@@ -242,28 +320,73 @@ def byte_encode(text: str, leading_space: bool = False) -> str:
     return "".join(table[b] for b in raw)
 
 
-def build_bpe_merges(pieces: List[str]) -> List[str]:
-    """BPE merge ranks that rebuild every vocabulary piece from single
-    characters: for each piece the chain ('Ġ','w'), ('Ġw','o'), … merges
-    adjacent symbols left to right, so BPE re-assembles the whole piece and
-    the tokenizer looks up the exact word id. Pairs are deduplicated (first
-    word wins) and ranks follow piece order."""
-    ranks: List[str] = []
-    seen = set()
-    for piece in pieces:
-        chars = list(piece)
-        i = 0
-        # No i++ after a merge: the merged symbol is immediately re-paired
-        # with the next one, so repeated letters assemble correctly
-        # ('Ġ h', 'Ġh e', 'Ġhe l', 'Ġhel l', 'Ġhell o' for 'Ġhello').
-        while i + 1 < len(chars):
-            entry = chars[i] + " " + chars[i + 1]
-            if entry not in seen:
-                seen.add(entry)
-                ranks.append(entry)
-            chars[i] = chars[i] + chars[i + 1]
-            del chars[i + 1]
-    return ranks
+def learn_bpe_merges(docs: List[str]) -> "tuple[List[str], List[str]]":
+    """Learns the BPE merge order the way real tokenizers train: every
+    exported word piece (both spellings, as independent documents) starts as
+    its single characters; each round the globally most frequent adjacent
+    pair merges everywhere it occurs (ties broken deterministically by first
+    appearance), and the merged symbol becomes an intermediate piece. The
+    learned order is EXACTLY what greedy rank-based BPE in llama.cpp replays —
+    the training merge sequence for a word is its greedy rank order restricted
+    to that word — so every word composes back to its trained id by
+    construction, including words with repeated substrings ("woodwork"
+    composes through "wood"+"work", not a prefix chain). A prefix-chain
+    emission cannot guarantee this: a competing pair from another word (the
+    "wo" of "work" inside "woodwork") fires first under greedy ranking and
+    leaves the word fragmented. Returns the ordered merge keys ("left right")
+    and every multi-character product the merges create (the export appends
+    them to the vocabulary with zero embedding rows). A final greedy
+    simulation over every document guards the guarantee: any piece that fails
+    to re-assemble aborts the export."""
+    symbolizations = [list(doc) for doc in docs]
+    merges: List[str] = []
+    products: List[str] = []
+    while True:
+        counts: Dict[str, int] = {}
+        order_seen: Dict[str, int] = {}
+        first_seen = 0
+        for syms in symbolizations:
+            for i in range(len(syms) - 1):
+                key = syms[i] + " " + syms[i + 1]
+                counts[key] = counts.get(key, 0) + 1
+                if key not in order_seen:
+                    order_seen[key] = first_seen
+                first_seen += 1
+        if not counts:
+            break   # every document is a single symbol
+        best = min(counts, key=lambda key: (-counts[key], order_seen[key]))
+        left, right = best.split(" ", 1)
+        merged = left + right
+        merges.append(best)
+        products.append(merged)
+        for syms in symbolizations:
+            i = 0
+            while i < len(syms) - 1:
+                if syms[i] == left and syms[i + 1] == right:
+                    syms[i] = merged
+                    del syms[i + 1]
+                i += 1
+
+    # Gate: greedy replay must re-assemble every document exactly.
+    rank = {key: idx for idx, key in enumerate(merges)}
+    for doc in docs:
+        syms = list(doc)
+        while len(syms) > 1:
+            best_r, best_i = None, -1
+            for i in range(len(syms) - 1):
+                r = rank.get(syms[i] + " " + syms[i + 1])
+                if r is not None and (best_r is None or r < best_r):
+                    best_r, best_i = r, i
+            if best_i < 0:
+                break
+            syms[best_i] += syms[best_i + 1]
+            del syms[best_i + 1]
+        if len(syms) != 1 or syms[0] != doc:
+            raise RuntimeError(
+                f"learned BPE merge order cannot compose the vocabulary piece "
+                f"{doc!r} under greedy llama.cpp BPE — the exported tokenizer "
+                "would fragment prompts into untrained ids")
+    return merges, products
 
 
 def _resolve_output_file(path: str, default_name: str, extension: str) -> Path:
@@ -324,8 +447,108 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
     physical_layers = layers * loop   # Loop Transformer: unrolled for llama.cpp
     wte = by_name[f"{_GPT2_PREFIX}wte"]
     wpe = by_name[f"{_GPT2_PREFIX}wpe"]
-    vocab_size = wte.shape[0]
     ffn = by_name[f"{_GPT2_PREFIX}l0.ffn.w1"].shape[0]
+
+    # Word-tokenizer minds: llama.cpp's GPT-2 BPE distinguishes the
+    # line-initial spelling ("user" — bare) from the mid-line one
+    # (" user" → "Ġuser"), but Cognify's word tokenizer is position-blind
+    # and only ever trained the bare word. Export BOTH spellings as
+    # separate vocab entries pointing at the SAME trained embedding row,
+    # so a rendered prompt tokenizes to exactly the trained ids no matter
+    # where a word stands in the line. Byte-level exports keep the plain
+    # single-form vocabulary (their training text carried the raw bytes).
+    word_mode = cfg.tokenizer == ModelTokenizer.WORD
+    emb_dim = wte.shape[1]
+    # Output-row kinds for the untied output head (see below): GForm pieces
+    # carry the full trained logit, Bare twins are squashed, Specials are
+    # squashed except <eos>, Untrained bytes/intermediates get zero rows.
+    if word_mode:
+        export_pieces: List[str] = []
+        wte_data: List[float] = []
+        piece_kinds: List[str] = []
+        for tid, word in enumerate(vocab):
+            # Word-mode specials INCLUDE the think markers (vocab ids 4/5):
+            # as single pieces they are matched by exact string before the
+            # GPT-2 pre-tokenizer runs — as normal pieces the regex shreds
+            # "<think>" into untrained byte fragments.
+            special = tid < 6   # <pad> <unk> <bos> <eos> <think> </think>
+            export_pieces.append(word if special
+                                 else byte_encode(word, leading_space=True))
+            row = wte.data[tid * emb_dim:(tid + 1) * emb_dim]
+            wte_data.extend(row)
+            piece_kinds.append("special" if special else "gform")
+            if not special:
+                # bare, line-initial spelling — same trained embedding row
+                export_pieces.append(word)
+                wte_data.extend(row)
+                piece_kinds.append("bare")
+    else:
+        export_pieces = [w if w in _SPECIAL_TOKENS
+                         else byte_encode(w, leading_space=True) for w in vocab]
+        wte_data = list(wte.data)
+        piece_kinds = ["special" if w in _SPECIAL_TOKENS else "gform"
+                       for w in vocab]
+
+    # GPT-2 BPE composability: llama.cpp assembles every prompt word from
+    # single bytes via the merge ranks, and every merge RESULT must be a
+    # vocab piece — a vocab of only whole words cannot even start ("user"
+    # needs the intermediates 'us'/'use' in the vocab, and any character
+    # without a piece is silently DROPPED from the prompt). Learn the merge
+    # order over the word pieces themselves (greedy rank replay then composes
+    # every word by construction, repeated substrings included), then append
+    # the full byte alphabet plus every learned intermediate product with
+    # zero embedding rows. Trained ids stay stable (appended at the end).
+    word_docs = [p for p, kind in zip(export_pieces, piece_kinds)
+                 if kind != "special"]
+    learned_merges, learned_products = learn_bpe_merges(word_docs)
+    known = set(export_pieces)
+    for ch in _byte_map():
+        if ch not in known:
+            known.add(ch)
+            export_pieces.append(ch)
+            wte_data.extend([0.0] * emb_dim)
+            piece_kinds.append("untrained")
+    for product in learned_products:
+        if product not in known:
+            known.add(product)
+            export_pieces.append(product)
+            wte_data.extend([0.0] * emb_dim)
+            piece_kinds.append("untrained")
+    wte_shape = (len(export_pieces), emb_dim)
+    vocab_size = wte_shape[0]
+
+    # Untied output head: llama.cpp concatenates pieces byte-exactly, so
+    # generation must emit the Ġ-prefixed (mid-line) spelling — a bare piece
+    # loses its leading space ("knownto", "ianswer"). The trained head rows
+    # live on the BARE words (the runtime tokenizer is position-blind:
+    # encode_context only ever produces bare ids), so the export MIRRORS each
+    # trained row onto the Ġ twin and squashes the bare twin to a small
+    # positive scale: the sampling distribution keeps the trained logits on
+    # the Ġ ids (same ranking, no sign flips), bare twins sit far below, and
+    # the zero-row byte/intermediate ids stay behind trained words. <eos>
+    # keeps its full trained row — the model must be able to end its replies;
+    # pad, unk and bos are squashed like bare words.
+    _SQUASH_SCALE = 0.05
+    trained_rows = wte.data   # trained rows, vocab order
+    output_data: List[float] = []
+    for i, kind in enumerate(piece_kinds):
+        if kind == "untrained":
+            output_data.extend([0.0] * emb_dim)
+            continue
+        # trained row of this piece: specials and byte-mode words keep their
+        # id; word-mode pairs share the trained row of vocab id 6 + (i-6)/2
+        # (ids 0..5 are the six word-mode specials, single pieces).
+        trained_index = 6 + (i - 6) // 2 if word_mode and i >= 6 else i
+        # The model must END replies (eos) and CLOSE thoughts (</think>):
+        # both keep their full trained row. </think> must ALSO stay a NORMAL
+        # token type (see below) — the server's sampler refuses CONTROL
+        # tokens, and the top-1 token at the thought-close decision (~0.77)
+        # would silently never be generated.
+        scale = 1.0 if (kind == "gform"
+                        or (kind == "special" and export_pieces[i] in ("<eos>", "<think>", "</think>"))) \
+            else _SQUASH_SCALE
+        row = trained_rows[trained_index * emb_dim:(trained_index + 1) * emb_dim]
+        output_data.extend(scale * v for v in row)
 
     # Context extension (opt-in): stretch the trained absolute position
     # embeddings onto the requested window via linear interpolation (pi).
@@ -363,13 +586,20 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
 
     # tokenizer.ggml set: byte-unicode pieces, per-token types, specials and
     # merges that re-assemble every vocabulary word from its characters.
-    pieces: List[str] = []
+    # Pieces arrive FINAL: the bare + Ġ duplicate spellings are already
+    # applied for word-tokenizer minds (see above).
+    pieces = export_pieces
     types: List[int] = []
-    for tid, word in enumerate(vocab):
-        special = word in _SPECIAL_TOKENS
-        pieces.append(word if special else byte_encode(word, leading_space=True))
+    for piece in pieces:
+        # <think> is CONTROL (exact-string match before the pre-tokenizer
+        # keeps the rendered cue's tag intact); </think> stays NORMAL — the
+        # sampler refuses to emit CONTROL tokens, so a control-typed close
+        # marker can never be generated. Prompts never contain </think> in
+        # the think protocol, and the reasoning parser splits the generated
+        # TEXT on the literal string, so detokenization is what matters.
+        special = piece in ("<pad>", "<unk>", "<bos>", "<eos>", "<think>")
         types.append(_TOKEN_NORMAL if not special else
-                     (_TOKEN_UNKNOWN if tid == 1 else _TOKEN_CONTROL))
+                     (_TOKEN_UNKNOWN if piece == "<unk>" else _TOKEN_CONTROL))
     writer.add_string("tokenizer.ggml.model", "gpt2")
     writer.add_string("tokenizer.ggml.pre", "default")
     writer.add_value("tokenizer.ggml.tokens", GgufValueType.ARRAY, pieces)
@@ -377,7 +607,7 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
     writer.add_value("tokenizer.ggml.token_type", GgufValueType.ARRAY,
                      [(GgufValueType.INT32, t) for t in types])
     writer.add_value("tokenizer.ggml.merges", GgufValueType.ARRAY,
-                     build_bpe_merges(pieces))
+                     learned_merges)
     writer.add_uint32("tokenizer.ggml.bos_token_id", 2)
     writer.add_uint32("tokenizer.ggml.eos_token_id", 3)
     writer.add_uint32("tokenizer.ggml.unknown_token_id", 1)
@@ -427,19 +657,11 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
             "budget": mind.thinking_options.tokens_for(mind.thinking_options.level),
             "budgets": _budget_ladder(mind.thinking_options),
         },
-        "reasoning": {
-            "enabled": bool(mind.flags.get("reasoning", True)
-                            and mind.reasoning_options.enabled),
-            "level": effort_name(mind.reasoning_options.level),
-            "ceiling": ReasoningCeiling.parse(mind.reasoning_options.ceiling).value,
-            "levels": _effort_levels(mind.reasoning_options.ceiling),
-            "budget": mind.reasoning_options.tokens_for(mind.reasoning_options.level),
-            "budgets": _budget_ladder(mind.reasoning_options),
-        },
         "capabilities": capabilities,
         "tools": {"enabled": capabilities["tools"],
                   "count": len(tool_names), "names": tool_names},
     }
+    manifest["reasoning"] = _build_clamped_reasoning(mind)
     writer.add_string_array("cognify.modules", cap_names)
     for cap, on in capabilities.items():
         writer.add_bool(f"cognify.{cap}.enabled", on)
@@ -456,7 +678,8 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
     # template that cannot render the mind's own format never reaches a GGUF.
     template = mind.generate_chat_template(
         json.dumps(manifest).replace("'", "\\u0027"))
-    _verify_generated_template(template, bool(mind.thinking_options.enabled))
+    _verify_generated_template(template, bool(mind.thinking_options.enabled),
+                               word_tokenizer_mode=word_mode)
     writer.add_string("cognify.chat_template.generator", TEMPLATE_GENERATOR)
     writer.add_string("tokenizer.chat_template", template)
 
@@ -496,7 +719,8 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
     writer.add_uint32("cognify.transformer.layers", layers)
     writer.add_uint32("cognify.transformer.loop", loop)
 
-    writer.add_tensor(TensorSpec("token_embd.weight", wte.data, *wte.shape))
+    writer.add_tensor(TensorSpec("token_embd.weight", wte_data, *wte_shape))
+    writer.add_tensor(TensorSpec("output.weight", output_data, *wte_shape))   # untied head: trained logits on the Ġ forms (see above)
     writer.add_tensor(TensorSpec("position_embd.weight", wpe_data, *wpe_shape))
     for l in range(physical_layers):
         # Unroll: physical layer l carries the weights of logical block
