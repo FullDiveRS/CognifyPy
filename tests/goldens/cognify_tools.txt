@@ -1,1 +1,1 @@
-tools [{"description":"tells the time","name":"clock"}]<eos>user hello<eos>assistant thought<think>
+tools [{"description":"tells the time","name":"clock"}]<eos>user hello<eos>assistant thought

@@ -225,21 +225,12 @@ def _verify_generated_template(template: str, thinking_enabled: bool,
     mind's own format through the built-in engine byte-exactly before it is
     written into a GGUF — a manifest `set` or provenance comment that leaks
     into the render, or a broken tools/thinking branch, aborts the export.
-    Thinking-enabled templates are additionally rendered with every
-    ``reasoning_effort`` level (the cue must emit the effort line before
-    itself, then the cue with the think-open marker llama.cpp needs to keep
-    generating until the answer) and with ``enable_thinking=false`` (the
-    plain cue, no effort line, no think marker) — the same triggers Unsloth
-    Studio's template scan keys on. ``word_tokenizer_mode`` mirrors what the
-    model trained on: word-tokenizer minds strip punctuation, so the
-    expected render is colon-less and joined with the literal <eos> token
-    text (the training stream's boundary). Word-mode minds end the cue with
-    ``<think>`` — the marker observe_dialogue trains as a vocabulary token;
-    byte-mode minds keep the colon-less plain cue."""
-    think_mark = "<think>" if word_tokenizer_mode else ""
+    ``word_tokenizer_mode`` mirrors what the model trained on: word-tokenizer
+    minds strip punctuation, so the expected render is colon-less and joined
+    with the literal <eos> token text (the training stream's boundary)."""
     if word_tokenizer_mode:
-        expected = ("user hello<eos>assistant thought" + think_mark
-                    if thinking_enabled else "user hello<eos>assistant")
+        expected = ("user hello<eos>assistant thought" if thinking_enabled
+                    else "user hello<eos>assistant")
     else:
         expected = ("user: hello<eos>assistant: thought:" if thinking_enabled
                     else "user: hello<eos>assistant:")
@@ -467,11 +458,7 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
         wte_data: List[float] = []
         piece_kinds: List[str] = []
         for tid, word in enumerate(vocab):
-            # Word-mode specials INCLUDE the think markers (vocab ids 4/5):
-            # as single pieces they are matched by exact string before the
-            # GPT-2 pre-tokenizer runs — as normal pieces the regex shreds
-            # "<think>" into untrained byte fragments.
-            special = tid < 6   # <pad> <unk> <bos> <eos> <think> </think>
+            special = word in _SPECIAL_TOKENS
             export_pieces.append(word if special
                                  else byte_encode(word, leading_space=True))
             row = wte.data[tid * emb_dim:(tid + 1) * emb_dim]
@@ -536,16 +523,10 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
             output_data.extend([0.0] * emb_dim)
             continue
         # trained row of this piece: specials and byte-mode words keep their
-        # id; word-mode pairs share the trained row of vocab id 6 + (i-6)/2
-        # (ids 0..5 are the six word-mode specials, single pieces).
-        trained_index = 6 + (i - 6) // 2 if word_mode and i >= 6 else i
-        # The model must END replies (eos) and CLOSE thoughts (</think>):
-        # both keep their full trained row. </think> must ALSO stay a NORMAL
-        # token type (see below) — the server's sampler refuses CONTROL
-        # tokens, and the top-1 token at the thought-close decision (~0.77)
-        # would silently never be generated.
+        # id; word-mode pairs share the trained row of vocab id 4 + (i-4)/2
+        trained_index = 4 + (i - 4) // 2 if word_mode and i >= 4 else i
         scale = 1.0 if (kind == "gform"
-                        or (kind == "special" and export_pieces[i] in ("<eos>", "<think>", "</think>"))) \
+                        or (kind == "special" and export_pieces[i] == "<eos>")) \
             else _SQUASH_SCALE
         row = trained_rows[trained_index * emb_dim:(trained_index + 1) * emb_dim]
         output_data.extend(scale * v for v in row)
@@ -591,13 +572,7 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
     pieces = export_pieces
     types: List[int] = []
     for piece in pieces:
-        # <think> is CONTROL (exact-string match before the pre-tokenizer
-        # keeps the rendered cue's tag intact); </think> stays NORMAL — the
-        # sampler refuses to emit CONTROL tokens, so a control-typed close
-        # marker can never be generated. Prompts never contain </think> in
-        # the think protocol, and the reasoning parser splits the generated
-        # TEXT on the literal string, so detokenization is what matters.
-        special = piece in ("<pad>", "<unk>", "<bos>", "<eos>", "<think>")
+        special = piece in _SPECIAL_TOKENS
         types.append(_TOKEN_NORMAL if not special else
                      (_TOKEN_UNKNOWN if piece == "<unk>" else _TOKEN_CONTROL))
     writer.add_string("tokenizer.ggml.model", "gpt2")

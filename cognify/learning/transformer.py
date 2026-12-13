@@ -663,46 +663,45 @@ class TransformerLM:
                         boundary_k.append(hk)
         self._tokens_since_train = 0
 
-        if len(stream) < 3:
-            # Not enough language yet — do not perturb the weights on 2 tokens.
-            return TransformerTrainingReport(
-                0, 0, self._last_loss, self._last_loss,
-                self.n_params, len(self._vocab), time.time() - start)
+        total_tokens = sum(len(self._encode_text(s)) for s in self._buffer)
+        if total_tokens < 2:
+            return TransformerTrainingReport(0, 0, self._last_loss, self._last_loss,
+                                             self.n_params, len(self._vocab),
+                                             time.time() - start)
+
+        # Token stream: <bos> opens it once, sentences are separated by <eos>.
+        # llama.cpp (and Mind's own runtime) feed prompts as LEFT-ALIGNED token
+        # sequences whose turns are joined with <eos>, so training windows must
+        # cross sentence boundaries and sit at positions 0..k-1. The old
+        # per-sentence, left-<bos>-padded windows only ever showed <eos> as a
+        # line-final target and content at the window's RIGHT edge — layouts
+        # llama.cpp can never produce — so exported models answered
+        # boundary-token (<eos>/<bos>) spam to any real prompt.
+        stream: List[int] = [_BOS_ID]
+        for sentence in self._buffer:
+            stream.extend(self._encode_text(sentence))
+            stream.append(_EOS_ID)
 
         # The window set is SAMPLED ONCE — contiguous LEFT-ALIGNED slices
-        # stream[i:i+k) at positions 0..k-1 (k <= context_len), targets
-        # shifted left with the true next stream token at position k-1,
-        # positions >= k masked out of the loss. Every window length occurs
-        # at every stream position, exactly the layouts llama.cpp's
-        # left-aligned prompts produce. A fixed set keeps the per-epoch
-        # losses comparable (each epoch sees the same windows in a fresh
-        # order). window_length_bias forces that share of windows to the
-        # FULL available length (k = min(context_len, remaining)): uniform k
-        # left most windows shorter than the context, so the user ->
-        # thought -> answer arc of a dialogue (10-13 tokens) was almost
-        # never trained and the exported model could not bridge cue to
-        # answer.
+        # stream[i:i+k) at positions 0..k-1 (k <= context_len), targets shifted
+        # left with the true next stream token at position k-1, positions >= k
+        # masked out of the loss. A fixed set keeps the per-epoch losses
+        # comparable (each epoch sees the same windows in a fresh order).
         rng = random.Random(self.cfg.seed + self._epochs_trained * 7919)
         s_len = len(stream)
         epoch_window_count = min(self.cfg.max_windows_per_epoch, s_len - 1)
-        t = self.cfg.context_len
         xs: List[List[int]] = []
         ys: List[List[int]] = []
         ks: List[int] = []
+        t = self.cfg.context_len
         for _ in range(epoch_window_count):
             i = rng.randrange(s_len - 1)
-            max_k = min(t, s_len - i - 1)
-            k = max_k if rng.random() < opts.window_length_bias \
-                else 1 + rng.randrange(max_k)
+            k = 1 + rng.randrange(min(t, s_len - i - 1))
             x = stream[i:i + k] + [_PAD_ID] * (t - k)
             y = x[1:k] + [stream[i + k]] + [_PAD_ID] * (t - k)
             xs.append(x)
             ys.append(y)
             ks.append(k)
-        xs.extend(boundary_x)
-        ys.extend(boundary_y)
-        ks.extend(boundary_k)
-        epoch_window_count = len(xs)
         order = list(range(epoch_window_count))
         initial_loss = math.nan
         final_loss = math.nan
@@ -784,63 +783,7 @@ class TransformerLM:
             ran, epoch_window_count if ran > 0 else 0,
             initial_loss if not math.isnan(initial_loss) else final_loss,
             final_loss, self.n_params, len(self._vocab), time.time() - start,
-            learning_rates, per_epoch, stopped_early,
-            val_epoch if val_epoch else None,
-            best_val if (val_seqs is not None and not math.isnan(best_val)) else None,
-            restored_best)
-
-    # ------------------------------------------------------------------
-    # Stream building + dialogue-arc boundaries + held-out framing
-    # ------------------------------------------------------------------
-    def _append_item(self, item: Tuple[Optional[str], Optional[List[int]]],
-                     stream: List[int]) -> None:
-        """Appends one buffer item to the training stream, closing it with
-        <eos> (dialogue fragments keep their internal turn boundaries; the
-        <eos> here closes the answer exactly like the exported chat format
-        does)."""
-        sentence, fragment = item
-        if fragment is not None:
-            stream.extend(fragment)
-        else:
-            stream.extend(self._encode_text(sentence or ""))
-        stream.append(_EOS_ID)
-
-    def _compute_arc_boundaries(self, fragment: List[int]) -> List[int]:
-        """Structural positions inside a dialogue fragment whose NEXT token
-        is a transition the model must learn exactly: the bare assistant cue
-        of a direct-answer arc (-> the answer's first word), the think-close
-        marker (-> the answer's first word), and the fragment's last token
-        (-> the closing <eos>). Random window sampling rarely ends on one of
-        these; train() guarantees each one a full-length window every
-        epoch."""
-        result: List[int] = []
-        assistant_id = self._index.get("assistant", -1)
-        thought_id = self._index.get("thought", -1)
-        for j in range(len(fragment) - 1):
-            if (fragment[j] == THINK_END_TOKEN_ID
-                    or fragment[j] == THINK_TOKEN_ID
-                    # The close DECISION: the thought's last token must
-                    # PREDICT </think>. Without this boundary the emission of
-                    # the close marker is trained only through randomly
-                    # sampled windows (~a 10% shot per epoch), while every
-                    # phrase->phrase transition is trained in full-arc windows
-                    # — so a trained model chains pool phrases forever and
-                    # never closes the thought. The close decision is
-                    # context-free by design (the thought pool is fixed), so
-                    # these windows are added at every arc length.
-                    or fragment[j + 1] == THINK_END_TOKEN_ID
-                    or (assistant_id >= 0 and fragment[j] == assistant_id
-                        and fragment[j + 1] != thought_id)):
-                result.append(j)
-        result.append(len(fragment) - 1)
-        return sorted(set(result))
-
-    def _frame_sequence(self, text: str) -> List[int]:
-        """Sentence/text -> token sequence + closing <eos> for held-out
-        scoring — the framing a line has inside the training stream and an
-        observed line has inside a llama.cpp prompt (add_bos_token=false:
-        no <bos>)."""
-        return self._encode_text(text or "") + [_EOS_ID]
+            learning_rates, per_epoch, stopped_early)
 
     def _train_batch(self, xs: List[List[int]], ys: List[List[int]],
                      ks: List[int], lr: float) -> float:
@@ -869,71 +812,13 @@ class TransformerLM:
                         loss_row -= math.log(max(prow[i], 1e-12))
                         row[i] -= 1.0
                 for i in range(v):
-                    row[i] /= k    # mean over trained positions
-                window_loss += loss_row
+                    row[i] /= k
+                loss_sum += loss_row
             self._backward(cache, y, d_logits, grads)
-            # This window's per-position mean, accumulated AFTER the window
-            # completes. (The old code divided the RUNNING batch total here,
-            # folding every earlier window's loss into the reported number —
-            # the "loss" the report and the early stopping watched was not
-            # the mean cross-entropy at all.)
-            loss_sum += window_loss / k
+            loss_sum /= k
         batch = len(xs)
         self._apply_grads(grads, batch, lr)
         return loss_sum / batch
-
-    # ------------------------------------------------------------------
-    # Weight snapshots — restore-best for validation early stopping
-    # ------------------------------------------------------------------
-    def _take_snapshot(self) -> Dict[str, Any]:
-        """Deep-copies every trainable tensor (the restore-best checkpoint)."""
-        return {
-            "wte": [row[:] for row in self._wte],
-            "wpe": [row[:] for row in self._wpe],
-            "blocks": [{
-                "ln1g": list(b.ln1g), "ln1b": list(b.ln1b),
-                "wq": [row[:] for row in b.wq], "bq": list(b.bq),
-                "wk": [row[:] for row in b.wk], "bk": list(b.bk),
-                "wv": [row[:] for row in b.wv], "bv": list(b.bv),
-                "wo": [row[:] for row in b.wo], "bo": list(b.bo),
-                "ln2g": list(b.ln2g), "ln2b": list(b.ln2b),
-                "f1": [row[:] for row in b.f1], "bf1": list(b.bf1),
-                "f2": [row[:] for row in b.f2], "bf2": list(b.bf2),
-            } for b in self._blocks],
-            "lnfg": list(self._lnfg), "lnfb": list(self._lnfb),
-            "last_loss": self._last_loss,
-        }
-
-    def _restore_snapshot(self, snap: Dict[str, Any]) -> None:
-        """Copies a snapshot's tensors back into the live model — the
-        snapshot also restores the last_loss it was taken with."""
-        self._copy_matrix(snap["wte"], self._wte)
-        self._copy_matrix(snap["wpe"], self._wpe)
-        for src, dst in zip(snap["blocks"], self._blocks):
-            dst.ln1g[:] = src["ln1g"]
-            dst.ln1b[:] = src["ln1b"]
-            self._copy_matrix(src["wq"], dst.wq)
-            dst.bq[:] = src["bq"]
-            self._copy_matrix(src["wk"], dst.wk)
-            dst.bk[:] = src["bk"]
-            self._copy_matrix(src["wv"], dst.wv)
-            dst.bv[:] = src["bv"]
-            self._copy_matrix(src["wo"], dst.wo)
-            dst.bo[:] = src["bo"]
-            dst.ln2g[:] = src["ln2g"]
-            dst.ln2b[:] = src["ln2b"]
-            self._copy_matrix(src["f1"], dst.f1)
-            dst.bf1[:] = src["bf1"]
-            self._copy_matrix(src["f2"], dst.f2)
-            dst.bf2[:] = src["bf2"]
-        self._lnfg[:] = snap["lnfg"]
-        self._lnfb[:] = snap["lnfb"]
-        self._last_loss = snap["last_loss"]
-
-    @staticmethod
-    def _copy_matrix(src: List[List[float]], dst: List[List[float]]) -> None:
-        for r in range(min(len(src), len(dst))):
-            dst[r][:] = src[r][:len(dst[r])]
 
     # ------------------------------------------------------------------ forward
     def _layer_norm(self, x: List[List[float]], g: List[float], b: List[float]):
@@ -1391,8 +1276,7 @@ class TransformerLM:
         # after a prompt of n tokens.
         read = min(len(content), self.cfg.context_len) - 1
         probs = self._softmax(cache["logits"][read])
-        scored = [(self._token_text(i), probs[i], i)
-                  for i in range(self._special_count, len(self._vocab))
+        scored = [(self._token_text(i), probs[i]) for i in range(_SPECIAL_COUNT, len(self._vocab))
                   if probs[i] > 1e-9]
         scored.sort(key=lambda pair: -pair[1])
         top = scored[:count]
@@ -1457,7 +1341,7 @@ class TransformerLM:
         # add_bos_token=false): the scored text plus its closing <eos>.
         ids = encoded + [_EOS_ID]
         total, n = 0.0, 0
-        for pos in range(len(ids)):
+        for pos in range(1, len(ids)):
             content = ids[max(0, pos - self.cfg.context_len):pos]
             window = self._pad(content)
             cache = self._forward(window, training=False)
@@ -1494,21 +1378,9 @@ class TransformerLM:
             # left-aligned: next-token logits sit at the last content position
             read = min(len(ids), self.cfg.context_len) - 1
             logits = cache["logits"][read]
-            # Temperature sampling over the real word tokens PLUS the end
-            # token; pad/unk/bos and the think markers stay excluded.
-            first_content = max(_EOS_ID + 1, self._special_count)
-            pool = [i for i in range(_EOS_ID, len(self._vocab))
-                    if i == _EOS_ID or i >= first_content]
-            m = max(logits[i] for i in pool)
-            weights = {i: math.exp((logits[i] - m) / max(0.05, temperature))
-                       for i in pool}
-            total = sum(weights.values())
-            # Thinking guard: while a <think> is open (opened in the prompt
-            # tail or by generation, not yet closed), EOS stays out of the
-            # pool — the thought can't silently truncate before </think>.
-            if self._contains_open_think(ids):
-                total -= weights[_EOS_ID]
-                weights[_EOS_ID] = 0.0
+            m = max(logits[_EOS_ID:])
+            weights = [math.exp((logits[i] - m) / max(0.05, temperature))
+                       for i in range(_EOS_ID, len(self._vocab))]
             # No-triple guard: zero the token the last two already are.
             if len(ids) >= 2 and ids[-1] == ids[-2]:
                 total -= weights.get(ids[-1], 0.0)
@@ -1528,38 +1400,20 @@ class TransformerLM:
             ids.append(chosen)
         if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
             return self._bpe.decode(produced)  # pieces are bytes: join them, not with spaces
-        return " ".join(self._vocab[i] if i < len(self._vocab) else _UNK
-                        for i in produced)
+        return " ".join(self._vocab[i] for i in produced)
 
     def evaluate(self, lines) -> "tuple[float, int]":
         """Scores lines WITHOUT touching the weights or the observation
-        buffer — the validation half of a train/validation split. Each line
-        is framed like a training-stream item (tokens + closing ``<eos>``,
-        no ``<bos>``) and scored with sliding left-aligned windows: every
-        ADJACENT next-token pair is scored exactly once, with the longest
-        context the window allows (causal attention makes shorter windows'
-        predictions for the same pair identical). Returns the mean
-        cross-entropy in nats/token and the number of scored pairs —
-        directly comparable to :meth:`evaluate_detailed`, whose
-        :class:`EvaluationResult` also separates ``<unk>`` targets from the
-        honest known-token loss. Returns (NaN, 0) when untrained or nothing
-        was scoreable."""
-        result = self.evaluate_detailed(lines)
-        return result.loss, result.tokens
-
-    def evaluate_detailed(self, lines) -> EvaluationResult:
-        """The detailed form of :meth:`evaluate`: the headline loss (all
-        targets, with ``<unk>`` clamped at 27.63 nats like training sees
-        it), the loss over KNOWN targets only, the ``<unk>`` target count
-        and the uniform baseline ``ln(vocabulary)`` over the same pairs —
-        the four numbers that make a tiny word-level model's validation
-        report honest. The old single number could look terrible purely
-        because the held-out words had never been observed; the coverage
-        split shows whether the model is actually bad or merely seeing new
-        words."""
-        if lines is None or not self.is_trained:
-            return EvaluationResult(math.nan, math.nan, 0, 0, math.nan,
-                                    len(self._vocab))
+        buffer — the validation half of a train/validation split. Builds the
+        same next-token windows training does (left-aligned slices of a
+        <bos>…<eos> line, <pad> tail) and averages the SAME cross-entropy the
+        training loop minimizes (full softmax over the vocabulary, unmasked
+        positions only) on a forward-only pass, so the number is directly
+        comparable to the deep-training report's loss. Returns (mean
+        nats/token, positions scored); the loss is NaN when the model is
+        untrained or nothing was scoreable."""
+        if not lines or not self.is_trained:
+            return float("nan"), 0
         nll_sum = 0.0
         known_sum = 0.0
         positions = 0
@@ -1567,52 +1421,21 @@ class TransformerLM:
         for line in lines:
             if not line or not line.strip():
                 continue
-            seq_sum, seq_known, seq_count, seq_unk = self._score_sequence(
-                self._frame_sequence(line))
-            nll_sum += seq_sum
-            known_sum += seq_known
-            positions += seq_count
-            unk_targets += seq_unk
-        return EvaluationResult(
-            nll_sum / positions if positions > 0 else math.nan,
-            known_sum / (positions - unk_targets)
-            if positions > unk_targets else math.nan,
-            positions, unk_targets,
-            math.log(len(self._vocab)) if positions > 0 else math.nan,
-            len(self._vocab))
-
-    def _score_sequence(self, seq: List[int]) -> "tuple[float, float, int, int]":
-        """Sliding-window scoring of one <eos>-framed sequence: forward-only,
-        every adjacent pair EXACTLY ONCE, with the pair's longest available
-        left context (<= context_len) — the layout training's left-aligned
-        windows produce. Returns the summed clamped cross-entropy, the same
-        sum over KNOWN targets only, the pair count and the <unk> target
-        count."""
-        total = 0.0
-        known_sum = 0.0
-        count = 0
-        unk = 0
-        t = self.cfg.context_len
-        for m in range(len(seq) - 1):
-            # Pair (seq[m] -> seq[m+1]): window content seq[st..m+1) with
-            # st = max(0, m-ctx+1), left-aligned at position 0; the
-            # prediction lives at the window's LAST content position —
-            # exactly where a full-length training window carries it.
-            st = max(0, m - t + 1)
-            win_len = m + 1 - st
-            x = [_PAD_ID] * t
-            for j in range(win_len):
-                x[j] = seq[st + j]
-            cache = self._forward(x, training=False)
-            target = seq[m + 1]
-            loss = -math.log(max(cache["probs"][win_len - 1][target], 1e-12))
-            total += loss
-            count += 1
-            if target == _UNK_ID:
-                unk += 1
-            else:
-                known_sum += loss
-        return total, known_sum, count, unk
+            ids = [_BOS_ID] + self._encode_text(line) + [_EOS_ID]
+            length = len(ids)
+            for st in range(length - 1):
+                max_e = min(length, st + 1 + t)
+                for e in range(st + 1, max_e):
+                    window_len = e - st
+                    x = ids[st:e] + [_PAD_ID] * (t - window_len)
+                    probs = self._forward(x, training=False)["probs"]
+                    for p in range(window_len):
+                        y = x[p + 1] if p + 1 < window_len else ids[e]
+                        nll_sum -= math.log(max(probs[p][y], 1e-12))
+                        positions += 1
+        if positions == 0:
+            return float("nan"), 0
+        return nll_sum / positions, positions
 
     # ------------------------------------------------------------------ state
     def to_dict(self) -> dict:

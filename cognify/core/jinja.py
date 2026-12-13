@@ -1422,9 +1422,7 @@ def cognify_chat_template(manifest_json: Optional[str] = None,
       space), so the rendered prompt must not contain the ``':'`` a
       colon-form template would produce — llama.cpp turns it into
       untrained vocab fragments. Word mode renders ``role content`` and
-      the cue ``assistant thought<think>`` (the think-open marker keeps
-      llama.cpp generating until the answer); byte-level minds keep the
-      colon form.
+      the cue ``assistant thought``; byte-level minds keep the colon form.
     * History turns are joined with the literal ``<eos>`` token text, not
       a newline: TransformerLM's training stream separates every observed
       line with EosId, so the rendered prompt must carry the same
@@ -1465,11 +1463,8 @@ def cognify_chat_template(manifest_json: Optional[str] = None,
         # think markers.
         parts.append("{%- if enable_thinking is defined and not enable_thinking %}"
                      + ("assistant" if word_tokenizer_mode else "assistant:")
-                     + "{% else %}{% if reasoning_effort is defined %}"
-                     + ("effort {{ reasoning_effort }}" if word_tokenizer_mode
-                        else "effort: {{ reasoning_effort }}")
-                     + "<eos>{% endif %}"
-                     + ("assistant thought<think>" if word_tokenizer_mode
+                     + "{% else %}"
+                     + ("assistant thought" if word_tokenizer_mode
                         else "assistant: thought:")
                      + "{% endif %}")
     else:

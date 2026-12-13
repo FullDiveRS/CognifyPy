@@ -369,7 +369,7 @@ class TestRealTemplateGoldens:
         template = cognify_chat_template(MANIFEST_ESCAPED, True)
         rendered = render(template, {"messages": []})
         assert "cognify_manifest" not in rendered
-        assert rendered == "assistant thought<think>"
+        assert rendered == "assistant thought"
         embedded = re.search(r"cognify_manifest = '(.*?)' %\}", template).group(1)
         manifest = json.loads(embedded.replace("\\u0027", "'"))
         assert manifest["description"] == "Yume's mind"
@@ -435,7 +435,7 @@ class TestMindApplyChatTemplate:
     def test_thinking_mind_cue_and_kwarg(self):
         mind = self.make_mind(thinking=True)
         assert mind.apply_chat_template([("user", "hello")]) \
-            == "user hello<eos>assistant thought<think>"
+            == "user hello<eos>assistant thought"
         assert mind.apply_chat_template([("user", "hello")],
                                         enable_thinking=False) \
             == "user hello<eos>assistant"
@@ -510,7 +510,7 @@ class TestExporterRoundTrip:
         # The built-in engine renders the file it ships with.
         rendered = render(template, {"messages": [{"role": "user",
                                                    "content": "hello"}]})
-        assert rendered == "user hello<eos>assistant thought<think>"
+        assert rendered == "user hello<eos>assistant thought"
         rendered = render(template, {"messages": [{"role": "user",
                                                    "content": "hello"}],
                                      "enable_thinking": False})
@@ -518,7 +518,7 @@ class TestExporterRoundTrip:
 
         # Mind default (no manifest line) matches the exported tail.
         assert mind.apply_chat_template([("user", "hello")]) \
-            == "user hello<eos>assistant thought<think>"
+            == "user hello<eos>assistant thought"
 
 
 # ------------------------------------------------------- template generation
@@ -535,7 +535,7 @@ class TestTemplateGeneration:
     def test_thinking_variant_shapes_the_cue(self):
         on = self.make_mind(thinking=True).generate_chat_template()
         assert "enable_thinking is defined" in on
-        assert "assistant thought<think>" in on
+        assert "assistant thought" in on
         off = self.make_mind(thinking=False).generate_chat_template()
         assert "enable_thinking" not in off
         assert off.endswith("assistant")
@@ -571,7 +571,7 @@ class TestTemplateGeneration:
         # the generated template still renders — the sanitized text cannot
         # terminate the comment early
         assert render(template, {"messages": []}) == \
-            ("assistant thought<think>" if mind.thinking_options.enabled else "assistant")
+            ("assistant thought" if mind.thinking_options.enabled else "assistant")
 
     def test_deterministic_bytes(self):
         a = self.make_mind(tools=True).generate_chat_template("MANIFEST")
@@ -596,13 +596,13 @@ class TestTemplateGeneration:
                              {"messages": [{"role": "user", "content": "hello"}],
                               "bos_token": "<bos>", "eos_token": "<eos>",
                               "add_generation_prompt": False})
-        assert out == "user hello<eos>assistant thought<think>"
+        assert out == "user hello<eos>assistant thought"
 
     def test_export_self_verification(self):
         from cognify.export.exporter import _verify_generated_template
         template = self.make_mind().generate_chat_template()
         _verify_generated_template(template, thinking_enabled=True)   # passes
-        doctored = template.replace("assistant thought<think>", "assistant")
+        doctored = template.replace("assistant thought", "assistant")
         with pytest.raises(RuntimeError, match="self-verification"):
             _verify_generated_template(doctored, thinking_enabled=True)
 

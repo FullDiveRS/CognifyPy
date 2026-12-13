@@ -329,13 +329,13 @@ class TestLlamaCppGguf:
         # llama.cpp's minja renders the template; verify with jinja2 (+ the
         # tojson filter minja provides but jinja2 core does not).
         template = gguf.metadata["tokenizer.chat_template"]
-        assert "assistant thought<think>" in template   # thinking cue (word mode: colon-less)
+        assert "assistant thought" in template   # thinking cue (word mode: colon-less)
         jinja2 = pytest.importorskip("jinja2")
         env = jinja2.Environment()
         env.filters["tojson"] = lambda v: json.dumps(v)
         rendered = env.from_string(template).render(
             messages=[{"role": "user", "content": "hello"}])
-        assert rendered.strip().endswith("assistant thought<think>")   # thinking cue by default
+        assert rendered.strip().endswith("assistant thought")   # thinking cue by default
         plain = env.from_string(template).render(
             messages=[{"role": "user", "content": "hi"}], enable_thinking=False)
         assert plain.strip().endswith("assistant")               # Qwen3-style kwarg drops it
