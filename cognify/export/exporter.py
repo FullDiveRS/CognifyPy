@@ -155,6 +155,36 @@ def _budget_ladder(options: Any) -> Dict[str, int]:
             for m in order[:order.index(top) + 1]}
 
 
+def _build_clamped_reasoning(mind: "Mind") -> Dict[str, Any]:
+    """The reasoning block of the exported manifest, with its effort ladder
+    clamped into the THINKING ladder.
+
+    Unsloth Studio scans the TEMPLATE TEXT for quoted level names and unions
+    every ladder it finds; a reasoning ceiling ABOVE the thinking ceiling
+    would advertise rungs the exported model cannot honor (the GGUF holds
+    frozen weights — the runtime reasoning loop does not ship). Lower
+    reasoning ceilings stay honest (a subset union-adds nothing), and the
+    current level is clamped the same way so it never quotes a rung outside
+    the thinking ladder."""
+    thinking_levels = _effort_levels(mind.thinking_options.ceiling)
+    reasoning_levels = [level for level in _effort_levels(mind.reasoning_options.ceiling)
+                        if level in thinking_levels]
+    current = effort_name(mind.reasoning_options.level)
+    if current not in thinking_levels:
+        current = thinking_levels[-1]
+    return {
+        "enabled": bool(mind.flags.get("reasoning", True)
+                        and mind.reasoning_options.enabled),
+        "level": current,
+        "ceiling": ReasoningCeiling.parse(mind.reasoning_options.ceiling).value,
+        "levels": reasoning_levels,
+        "budget": mind.reasoning_options.tokens_for(mind.reasoning_options.level),
+        "budgets": {level: budget
+                    for level, budget in _budget_ladder(mind.reasoning_options).items()
+                    if level in thinking_levels},
+    }
+
+
 class SamplingProfile(NamedTuple):
     """A serving-stack sampling profile shipped as GGUF metadata
     (``cognify.sampling.*``)."""
@@ -210,6 +240,34 @@ def _verify_generated_template(template: str, thinking_enabled: bool,
         raise RuntimeError(
             "generated chat template failed export self-verification: "
             f"expected {expected!r}, got {rendered!r}")
+
+    if not thinking_enabled:
+        return
+    # The effort selector: every rung the cue can name renders the effort
+    # line ahead of the cue (both Studio trigger strings fire), and the
+    # Qwen3-style off switch yields the plain cue with no effort line.
+    sep = " " if word_tokenizer_mode else ": "
+    cue = ("assistant thought" + think_mark) if word_tokenizer_mode \
+        else "assistant: thought:"
+    for level in ("low", "medium", "high", "xhigh", "max"):
+        effort_render = render(template, {"messages": [
+            {"role": "user", "content": "hello"}], "reasoning_effort": level})
+        expected_effort = (f"user{sep}hello<eos>effort{sep}{level}<eos>{cue}"
+                           if not word_tokenizer_mode else
+                           f"user hello<eos>effort {level}<eos>assistant thought{think_mark}")
+        if effort_render != expected_effort:
+            raise RuntimeError(
+                "generated chat template failed effort self-verification: "
+                f"expected {expected_effort!r}, got {effort_render!r}")
+    off_render = render(template, {"messages": [
+        {"role": "user", "content": "hello"}],
+        "enable_thinking": False, "reasoning_effort": "max"})
+    expected_off = ("user hello<eos>assistant" if word_tokenizer_mode
+                    else "user: hello<eos>assistant:")
+    if off_render != expected_off or "effort" in off_render:
+        raise RuntimeError(
+            "generated chat template failed enable_thinking=false "
+            f"self-verification: expected {expected_off!r}, got {off_render!r}")
 
 
 def _chat_template(manifest_json: str, thinking_enabled: bool,
@@ -574,19 +632,11 @@ def export_gguf_llama_cpp(mind: "Mind", path: str,
             "budget": mind.thinking_options.tokens_for(mind.thinking_options.level),
             "budgets": _budget_ladder(mind.thinking_options),
         },
-        "reasoning": {
-            "enabled": bool(mind.flags.get("reasoning", True)
-                            and mind.reasoning_options.enabled),
-            "level": effort_name(mind.reasoning_options.level),
-            "ceiling": ReasoningCeiling.parse(mind.reasoning_options.ceiling).value,
-            "levels": _effort_levels(mind.reasoning_options.ceiling),
-            "budget": mind.reasoning_options.tokens_for(mind.reasoning_options.level),
-            "budgets": _budget_ladder(mind.reasoning_options),
-        },
         "capabilities": capabilities,
         "tools": {"enabled": capabilities["tools"],
                   "count": len(tool_names), "names": tool_names},
     }
+    manifest["reasoning"] = _build_clamped_reasoning(mind)
     writer.add_string_array("cognify.modules", cap_names)
     for cap, on in capabilities.items():
         writer.add_bool(f"cognify.{cap}.enabled", on)

@@ -375,6 +375,27 @@ class TestRealTemplateGoldens:
         assert manifest["description"] == "Yume's mind"
         assert manifest["thinking"]["enabled"] is True
 
+    def test_effort_cue_renders_per_studio_contract(self):
+        variables = {"messages": [{"role": "user", "content": "hello"}]}
+        # effort line before the cue (byte-mode colon form, word-mode bare)
+        assert render(cognify_chat_template(None, True),
+                      {**variables, "reasoning_effort": "high"}) \
+            == "user hello<eos>effort high<eos>assistant thought<think>"
+        assert render(cognify_chat_template(None, True, word_tokenizer_mode=False),
+                      {**variables, "reasoning_effort": "high"}) \
+            == "user: hello<eos>effort: high<eos>assistant: thought:"
+        # without the variable the render is byte-identical to the plain cue
+        assert render(cognify_chat_template(None, True), dict(variables)) \
+            == "user hello<eos>assistant thought<think>"
+        assert render(cognify_chat_template(None, True, word_tokenizer_mode=False),
+                      dict(variables)) \
+            == "user: hello<eos>assistant: thought:"
+        # enable_thinking=false wins over any effort: plain cue, no effort line
+        assert render(cognify_chat_template(None, True),
+                      {**variables, "enable_thinking": False,
+                       "reasoning_effort": "max"}) \
+            == "user hello<eos>assistant"
+
     def test_qwen3_reasoning_content_message(self):
         # Qwen3 renders message.reasoning_content into the <think> block.
         messages = [

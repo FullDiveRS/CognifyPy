@@ -1066,6 +1066,32 @@ class Mind:
         self.neural_language_model.observe(text)
         self.neural_language_model.auto_train()
 
+    def observe_dialogue(self, user: str, thought: "str | None", answer: str,
+                         effort: "str | None" = None) -> None:
+        """Observes one structured dialogue turn — the chat shape the
+        exported chat template and llama.cpp actually produce: user turn,
+        optional ``effort <level>`` line, ``assistant thought`` cue with the
+        think markers around ``thought``, then the answer. The neural model
+        keeps the turn CONTIGUOUS (one training block, see
+        :meth:`TransformerLM.observe_dialogue`) so windows can cover the
+        full arc and generation learns to close the thought before
+        speaking; the n-gram model sees the same turn as flat lines. Pass a
+        None ``thought`` to train the direct-answer arc
+        (``enable_thinking=false``). Word-tokenizer minds only. This is how
+        a mind prepared for GGUF export should absorb its chat corpus — see
+        :func:`cognify.core.effort_training.generate_arcs` for ready-made
+        effort-laddered arcs."""
+        self.language_model.observe(f"user {user}")
+        if effort and effort.strip():
+            self.language_model.observe(f"effort {effort}")
+        if not thought or not thought.strip():
+            self.language_model.observe(f"assistant {answer}")
+        else:
+            self.language_model.observe(f"assistant thought {thought}")
+            self.language_model.observe(f"assistant {answer}")
+        self.neural_language_model.observe_dialogue(user, thought, answer, effort)
+        self.neural_language_model.auto_train()  # no-op until should_auto_train
+
     def predict_next(self, context: str, count: int = 5) -> List["TokenPrediction"]:
         """Next-token prediction: what would the mind say AFTER these words?
         A HYBRID: the n-gram model contributes exact local statistics, the

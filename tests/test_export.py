@@ -354,6 +354,64 @@ class TestLlamaCppGguf:
         assert manifest["tools"]["names"] == sorted(names)
         assert manifest["thinking"]["level"] == gguf.metadata["cognify.thinking.level"]
 
+    def test_exported_template_carries_both_studio_triggers(self, tmp_path):
+        mind = MindBuilder("Teko").with_thinking() \
+            .with_reasoning(ceiling="only5").build()
+        corpus = tmp_path / "trig.txt"
+        corpus.write_text("Teko is friendly.\nTeko likes code.\nThe sky is blue.\n",
+                          encoding="utf-8")
+        mind.train_file(str(corpus))
+        mind.train_deep_model(epochs=1)
+        path = tmp_path / "trig.gguf"
+        export_gguf_llama_cpp(mind, str(path))
+        gguf = read_gguf(str(path))
+        template = gguf.metadata["tokenizer.chat_template"]
+        assert "enable_thinking" in template
+        assert "reasoning_effort" in template
+
+    def test_studio_scan_returns_exactly_the_thinking_ladder(self, tmp_path):
+        # Port of Studio's level scan: every quoted rung of the canonical
+        # scale, "none" removed. The exported manifest clamps the reasoning
+        # ladder into the thinking ladder, so the scan (which unions every
+        # quoted ladder) returns exactly the thinking ladder — a reasoning
+        # ceiling above the thinking ceiling must not leak rungs.
+        scale = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+        def scan(template):
+            return [level for level in scale if level != "none" and (
+                f"'{level}'" in template or f'"{level}"' in template)]
+
+        mind = MindBuilder("Lad").with_thinking(ceiling="only2") \
+            .with_reasoning(ceiling="only5").build()
+        corpus = tmp_path / "lad.txt"
+        corpus.write_text("Lad is friendly.\nLad likes code.\nThe sky is blue.\n",
+                          encoding="utf-8")
+        mind.train_file(str(corpus))
+        mind.train_deep_model(epochs=1)
+        path = tmp_path / "lad.gguf"
+        export_gguf_llama_cpp(mind, str(path))
+        gguf = read_gguf(str(path))
+        template = gguf.metadata["tokenizer.chat_template"]
+        manifest = json.loads(
+            template.split("cognify_manifest = '")[1].split("' %}")[0]
+            .replace("\\u0027", "'"))
+        thinking_levels = manifest["thinking"]["levels"]
+        assert manifest["reasoning"]["levels"] == thinking_levels
+        assert scan(template) == thinking_levels
+
+    def test_effort_training_lines_pair_levels_with_growing_thoughts(self):
+        from cognify.core.effort_training import (EFFORT_LEVELS,
+                                                  generate_effort_lines)
+        lines = generate_effort_lines(word_tokenizer_mode=True, repeats_per_level=1)
+        assert len(lines) == 10          # 5 levels x (effort line + thought line)
+        for i, level in enumerate(EFFORT_LEVELS):
+            assert lines[2 * i] == f"effort {level}"
+            assert lines[2 * i + 1].startswith("assistant thought ")
+        assert len(lines[9]) > len(lines[1]) * 2   # thoughts grow with the rung
+        byte_lines = generate_effort_lines(word_tokenizer_mode=False, repeats_per_level=1)
+        assert byte_lines[0] == "effort: low"
+        assert byte_lines[1].startswith("assistant: thought:")
+
     def test_llamacpp_chat_template_reflects_thinking_switch(self, tmp_path):
         mind = MindBuilder("Mute").only("memory").with_thinking(False).build()
         corpus = tmp_path / "mute.txt"

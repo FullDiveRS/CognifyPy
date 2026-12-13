@@ -1443,6 +1443,24 @@ def cognify_chat_template(manifest_json: Optional[str] = None,
     parts.append("{% for m in messages %}{{ m['role'] }}" + sep
                  + "{{ m['content'] }}<eos>{% endfor %}")
     if thinking_enabled:
+        # The thinking cue carries BOTH strings Unsloth Studio scans for:
+        # "enable_thinking" (Qwen3-style on/off kwarg) and
+        # "reasoning_effort" (the effort selector). With no extra variables
+        # both renders stay byte-identical to the plain cue — every branch
+        # tests ``is defined`` first. When a client passes reasoning_effort,
+        # the effort line renders BEFORE the cue and joins with the <eos>
+        # boundary — the same line separator the training stream uses, so
+        # the model only honors it if "effort <level>" lines were observed
+        # during training (frozen weights cannot grow vocabulary at export
+        # time).
+        #
+        # The word-mode cue ends with the <think> marker: observe_dialogue
+        # trains the arc "assistant thought<think> ... </think> answer", and
+        # llama.cpp keeps generating past EOS while the thinking tag is open
+        # (Qwen3's forced-open rule), so the reply reaches the ANSWER
+        # instead of stopping inside the thought. Byte-mode minds carry the
+        # plain cue — their pieces are raw text and their corpora have no
+        # think markers.
         parts.append("{%- if enable_thinking is defined and not enable_thinking %}"
                      + ("assistant" if word_tokenizer_mode else "assistant:")
                      + "{% else %}"

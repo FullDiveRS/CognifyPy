@@ -29,8 +29,18 @@ from .deep_net import gelu, gelu_grad
 from .next_token import TokenPrediction
 
 _PAD, _UNK, _BOS, _EOS = "<pad>", "<unk>", "<bos>", "<eos>"
+_THINK, _THINK_END = "<think>", "</think>"
 _PAD_ID, _UNK_ID, _BOS_ID, _EOS_ID = 0, 1, 2, 3
-_SPECIAL_COUNT = 4
+# The two think markers exist as vocabulary ids in WORD mode only (ids 4..5)
+# — they carry the llama.cpp reasoning protocol (<think> opens a thought the
+# chat template emits after the assistant cue, </think> closes it and the
+# answer follows), which observe_dialogue() trains and the exported template
+# renders. Byte mode keeps the historical 4-token specials (its pieces are
+# raw text); see :meth:`TransformerLM._special_count`.
+THINK_TOKEN_ID = 4
+THINK_END_TOKEN_ID = 5
+_BOS_TOKEN_ID = 2
+_EOS_TOKEN_ID = 3
 
 _SENTENCE_SPLIT = re.compile(r"[.!?\;\n\r]+")
 
@@ -96,13 +106,65 @@ class TransformerTrainingReport:
     learning_rates: List[float] = field(default_factory=list)
     per_epoch_losses: List[float] = field(default_factory=list)
     stopped_early: bool = False
+    # Held-out loss after each epoch, in order — the metric early stopping
+    # watches (None when nothing was held out for this run).
+    validation_losses: Optional[List[float]] = None
+    # The best held-out loss seen during the run (None when nothing was held
+    # out). With restore_best on, the returned model's weights are exactly
+    # the ones that produced this number.
+    best_validation_loss: Optional[float] = None
+    # True when the weights were rolled back to the best monitored epoch
+    # (restore-best early stopping) instead of ending on the last one.
+    restored_best: bool = False
+
+
+@dataclass
+class EvaluationResult:
+    """The honest validation report for a word-level model: the plain loss
+    (all targets), the known-token loss (targets the model could name), the
+    ``<unk>`` target count and the uniform baseline over the same pairs. A
+    tiny corpus's held-out lines inevitably contain unseen words — the
+    ``<unk>`` targets are clamped at 27.6 nats each, which is how a loss can
+    look terrible while being mostly a coverage number, not a learning
+    number. Perplexity (``e^loss``) and coverage (``1 - unk share``) are
+    derived. Mirrors the C# ``EvaluationResult`` record."""
+
+    loss: float
+    known_token_loss: float
+    tokens: int
+    unk_tokens: int
+    uniform_loss: float
+    vocabulary: int
+
+    @property
+    def perplexity(self) -> float:
+        """Per-token perplexity of the headline loss (NaN when empty)."""
+        if math.isnan(self.loss) or self.loss > 500:
+            return math.nan
+        return math.exp(self.loss)
+
+    @property
+    def coverage(self) -> float:
+        """Share of scored targets the model could actually name (1 = none unseen)."""
+        return 1.0 - self.unk_tokens / self.tokens if self.tokens > 0 else math.nan
+
+    def __str__(self) -> str:
+        s = f"{self.loss:.3f} nats/token over {self.tokens} pairs"
+        if self.unk_tokens > 0:
+            s += (f" (unk {self.unk_tokens}/{self.tokens} = {self.coverage:.0%},"
+                  f" known-only {self.known_token_loss:.3f})")
+        if not math.isnan(self.uniform_loss):
+            s += f", uniform {self.uniform_loss:.3f}"
+        return s
 
 
 @dataclass
 class TransformerTrainOptions:
     """How one deep-training run should go — the knobs of the training loop:
     how many epochs, the learning rate (with per-epoch decay), when to stop
-    early, and who to tell about each epoch's loss.
+    early (on held-out loss when a validation split exists, otherwise on the
+    training loss), whether to roll the weights back to the best epoch, and
+    how training windows are shaped.
 
     ``model.train(TransformerTrainOptions(epochs=40, decay=0.95, patience=4,
     min_delta=1e-4, progress=lambda e, total, loss: print(e, loss)))``
@@ -113,6 +175,35 @@ class TransformerTrainOptions:
     decay: float = 1.0                      # lr *= decay after each epoch
     min_delta: float = 0.0                  # progress = loss improves by this (nats/token)
     patience: int = 0                       # stagnant epochs before early stop (0 = off)
+    # Lines scored (never trained on) after every epoch; early stopping
+    # watches this held-out loss. Pass the lines you deliberately kept out
+    # of training. When None, the run holds out its own tail split (see
+    # validation_fraction) — so every run validates by default.
+    validation_lines: Optional[List[str]] = None
+    # Without explicit validation_lines, the share of the observation
+    # buffer's most RECENT items held out of training and used as validation
+    # every epoch (0 disables; a split only forms when the buffer holds at
+    # least 8 items; capped at half the buffer). The held-out tail is what
+    # the model must handle next, which is what validation should measure.
+    validation_fraction: float = 0.15
+    # Share of training windows forced to the FULL available context length
+    # (the rest sample a uniform length as before). Uniform sampling left
+    # most windows shorter than the context on a real corpus, which is why a
+    # trained model could not bridge a chat cue to its answer — the 10-13
+    # token user -> thought -> answer arc was almost never inside a training
+    # window. Dialogue arcs need full-length windows to be learned.
+    window_length_bias: float = 0.5
+    # Roll the weights back to the best monitored epoch before returning
+    # (default on) — the caller asked for a MODEL, not a training-loss
+    # number. Off keeps the last epoch's weights.
+    restore_best: bool = True
+    # How many copies of each dialogue-arc boundary window (the
+    # assistant -> answer, </think> -> answer and answer -> <eos>
+    # transitions, in both the first-message and mid-conversation layouts)
+    # join the epoch's window set. These transitions are the whole point of
+    # chat training and a uniform window sample ends on one only rarely.
+    # Plain corpora have no dialogues, so this adds nothing for them.
+    boundary_window_copies: int = 2
     progress: Optional[Callable[[int, int, float], None]] = None  # (epoch, planned, loss)
 
     def __str__(self) -> str:  # pragma: no cover
@@ -151,6 +242,14 @@ class TransformerLM:
     """Decoder-only transformer LM: tiny enough for a cognitive cycle,
     real enough to generalize beyond the n-gram's exact tables."""
 
+    # Public vocabulary ids (mirrors the C# consts): the sequence-opening
+    # and turn-boundary specials exist in both tokenizer modes; the think
+    # markers exist in word mode only.
+    BOS_TOKEN_ID = _BOS_TOKEN_ID
+    EOS_TOKEN_ID = _EOS_TOKEN_ID
+    THINK_TOKEN_ID = THINK_TOKEN_ID
+    THINK_END_TOKEN_ID = THINK_END_TOKEN_ID
+
     def __init__(self, config: Optional[TransformerConfig] = None) -> None:
         self.cfg = config or TransformerConfig()
         self.cfg.validate()
@@ -162,7 +261,20 @@ class TransformerLM:
         self._bpe = ByteLevelTokenizer()
         if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
             self._init_byte_vocab()
-        self._buffer: List[str] = []
+        else:
+            # Ids 4, 5 (word mode): the think markers the reasoning
+            # protocol's dialogue arcs and the exported template need.
+            self._vocab.append(_THINK)
+            self._vocab.append(_THINK_END)
+            self._index[_THINK] = THINK_TOKEN_ID
+            self._index[_THINK_END] = THINK_END_TOKEN_ID
+        # Rolling training corpus. Items are either plain sentences (encoded
+        # at stream-build time like always) or dialogue blocks — pre-encoded
+        # token fragments from observe_dialogue that carry the llama.cpp
+        # reasoning protocol's think markers, which no text encoding can
+        # produce. Each item is a ``(sentence_or_None, fragment_or_None)``
+        # tuple.
+        self._buffer: List[Tuple[Optional[str], Optional[List[int]]]] = []
         self._tokens_observed = 0
         self._tokens_since_train = 0
         self._epochs_trained = 0
@@ -246,6 +358,22 @@ class TransformerLM:
         return len(self._buffer)
 
     @property
+    def buffered_dialogues(self) -> int:
+        """How many structured dialogue turns are waiting in the training
+        buffer (alongside the plain sentences)."""
+        return sum(1 for _, fragment in self._buffer if fragment is not None)
+
+    @property
+    def _special_count(self) -> int:
+        """Ids 0..3 are specials in both tokenizer modes; the two think
+        markers exist in word mode only (6 specials there, 4 in byte mode)."""
+        return 6 if self.cfg.tokenizer == ModelTokenizer.WORD else 4
+
+    @property
+    def _has_think_tokens(self) -> bool:
+        return self.cfg.tokenizer == ModelTokenizer.WORD
+
+    @property
     def epochs_trained(self) -> int:
         return self._epochs_trained
 
@@ -278,8 +406,7 @@ class TransformerLM:
             sentence = sentence.strip()
             if not sentence:
                 continue
-            self._buffer.append(sentence)
-            grew = False
+            self._buffer.append((sentence, None))
             if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
                 # Fixed byte vocabulary: count the byte tokens, nothing grows.
                 count = len(self._bpe.encode(sentence))
@@ -290,15 +417,75 @@ class TransformerLM:
                 self._tokens_observed += len(words)
                 self._tokens_since_train += len(words)
                 for w in words:
-                    if w not in self._index and len(self._vocab) < self.cfg.max_vocab:
-                        self._index[w] = len(self._vocab)
-                        self._vocab.append(w)
-                        grew = True
-            if grew:
-                self._init_vocab_embeddings()
-                self._adam.reset()
+                    self._ensure_word(w)
         if len(self._buffer) > MAX_BUFFERED_SENTENCES:
             del self._buffer[:len(self._buffer) - MAX_BUFFERED_SENTENCES]
+
+    def observe_dialogue(self, user: str, thought: Optional[str], answer: str,
+                         effort: Optional[str] = None) -> None:
+        """Observes one structured dialogue turn — the chat shape the exported
+        chat template and llama.cpp's reasoning protocol actually produce:
+        ``user …`` ``<eos>`` [``effort …`` ``<eos>``] ``assistant thought``
+        ``<think>`` thought ``</think>`` answer ``<eos>``. Unlike
+        :meth:`observe`, the turn lands in the training buffer as ONE
+        contiguous block (the think markers are inserted as tokens — no text
+        encoding can produce them in word mode), so sampled windows see the
+        full arc and generation learns to close the thought with
+        ``</think>`` before speaking the answer. A None ``thought`` trains
+        the direct-answer arc the ``enable_thinking=false`` cue needs (cue
+        ``assistant``, no think markers). Word mode only — byte-mode pieces
+        cannot carry the markers."""
+        if not self._has_think_tokens:
+            raise NotImplementedError(
+                "observe_dialogue requires the word tokenizer "
+                "(the think markers are word-mode specials).")
+        if not user or not user.strip() or not answer or not answer.strip():
+            raise ValueError("user and answer turns must be non-empty.")
+        fragment: List[int] = []
+
+        def add(text: str) -> None:
+            for w in self._tokenize(text):
+                self._ensure_word(w)
+            fragment.extend(self._encode_text(text))
+
+        # The role prefix is part of the trained surface: the exported chat
+        # template renders "{{ role }}{{ sep }}{{ content }}" —
+        # "user hello<eos>…" — so the arc must carry the same prefix, or
+        # every deployed prompt starts with a token the model has never
+        # seen in position.
+        add("user " + user)
+        fragment.append(_EOS_ID)
+        if effort and effort.strip():
+            add("effort " + effort)
+            fragment.append(_EOS_ID)
+        if not thought or not thought.strip():
+            add("assistant")
+        else:
+            add("assistant thought")
+            fragment.append(THINK_TOKEN_ID)
+            add(thought)
+            fragment.append(THINK_END_TOKEN_ID)
+        add(answer)
+        self._buffer.append((None, fragment))
+        self._tokens_observed += len(fragment)
+        self._tokens_since_train += len(fragment)
+        if len(self._buffer) > MAX_BUFFERED_SENTENCES:
+            del self._buffer[:len(self._buffer) - MAX_BUFFERED_SENTENCES]
+
+    def _ensure_word(self, word: str) -> None:
+        """Grows the vocabulary for a newly-seen word: a fresh embedding row
+        and an Adam reset (the shapes changed). Beyond the vocab cap
+        ``<unk>`` covers it; byte mode keeps its fixed vocabulary."""
+        if self.cfg.tokenizer == ModelTokenizer.BYTE_LEVEL:
+            return
+        if word in self._index:
+            return
+        if len(self._vocab) >= self.cfg.max_vocab:
+            return
+        self._index[word] = len(self._vocab)
+        self._vocab.append(word)
+        self._init_vocab_embeddings()
+        self._adam.reset()
 
     @staticmethod
     def _tokenize(text: str) -> List[str]:
@@ -366,11 +553,114 @@ class TransformerLM:
         """Trains on everything in the observation buffer; returns the report.
 
         Pass an :class:`TransformerTrainOptions` for full loop control — a
-        per-run learning rate with per-epoch decay, early stopping on stalled
-        loss, and a progress callback fired after every epoch."""
+        per-run learning rate with per-epoch decay, early stopping on the
+        HELD-OUT loss when a validation split exists (else the training
+        loss), restore-best weight rollback, and a progress callback fired
+        after every epoch."""
         start = time.time()
         opts = (epochs if isinstance(epochs, TransformerTrainOptions)
                 else TransformerTrainOptions(epochs=max(1, epochs) if epochs is not None else 8))
+
+        # Build the token stream: buffer items separated by <eos>. No
+        # <bos> — the exported GGUF sets add_bos_token=false, so llama.cpp
+        # prompts begin at position 0 with the user turn, and the learned
+        # positional embeddings must match that layout exactly. Plain
+        # sentences are encoded here; dialogue blocks from observe_dialogue
+        # append their pre-encoded fragment (which already carries the
+        # user/effort/think/answer arc's own <eos> boundaries) so the arc
+        # stays contiguous.
+        #
+        # VALIDATION SPLIT: explicit validation_lines, or — when none are
+        # given — the tail of the buffer (validation_fraction, minimum 8
+        # items) is held OUT of the training stream and scored every epoch.
+        # Early stopping then watches the HELD-OUT loss instead of the
+        # training loss: training loss keeps falling while the model
+        # memorizes its windows. With restore_best the weights roll back to
+        # the best monitored epoch before returning.
+        val_seqs: Optional[List[List[int]]] = None
+        stream: List[int] = []
+        if opts.validation_lines:                       # explicit held-out lines
+            train_items = list(self._buffer)
+            val_seqs = []
+            for line in opts.validation_lines:
+                seq = self._frame_sequence(line)
+                if len(seq) > 1:
+                    val_seqs.append(seq)
+        elif opts.validation_fraction > 0 and len(self._buffer) >= 8:
+            items = list(self._buffer)
+            hold_out = max(1, round(len(items) * min(0.5, opts.validation_fraction)))
+            train_items = items[:-hold_out]
+            framed: List[List[int]] = []
+            for sentence, fragment in items[-hold_out:]:
+                seq = (list(fragment) + [_EOS_ID]) if fragment is not None \
+                    else self._frame_sequence(sentence or "")
+                if len(seq) > 1:
+                    framed.append(seq)
+            val_seqs = framed or None
+        else:
+            train_items = list(self._buffer)
+
+        # Boundary windows (both layouts below): the structural transitions
+        # of dialogue arcs — the direct-answer cue (assistant -> answer),
+        # the think-close marker (</think> -> answer) and the answer's last
+        # token (-> <eos>) — are the whole point of chat training, yet a
+        # uniform window sample ends on one only rarely, so the exported
+        # model could open a thought but never reliably reach the answer.
+        boundary_x: List[List[int]] = []
+        boundary_y: List[List[int]] = []
+        boundary_k: List[int] = []
+        for item in train_items:
+            item_start = len(stream)
+            self._append_item(item, stream)
+            _, fragment = item
+            if fragment is None:
+                continue
+            for rel in self._compute_arc_boundaries(fragment):
+                # A think-close boundary whose window cannot hold the user
+                # turn (arc longer than the context) teaches the answer
+                # MARGINALLY — an unconditioned average over every prompt —
+                # and those windows outnumber the discriminating short ones,
+                # drowning the answer bridge in noise. Skip them: the
+                # answer-last boundary needs no user context, and the
+                # think-close transition transfers from the short arcs.
+                if fragment[rel] == THINK_END_TOKEN_ID and rel >= self.cfg.context_len:
+                    continue
+                # Deployment-exact window: THE ARC ALONE, truncated to the
+                # last context_len tokens ending at the boundary — the
+                # layout llama.cpp renders for a conversation's FIRST
+                # message (add_bos_token=false, no history before the user
+                # turn).
+                s = max(0, rel - self.cfg.context_len + 1)
+                k = rel - s + 1
+                x = [_PAD_ID] * self.cfg.context_len
+                for j in range(k):
+                    x[j] = fragment[s + j]
+                y = [_PAD_ID] * self.cfg.context_len
+                for j in range(k - 1):
+                    y[j] = x[j + 1]
+                y[k - 1] = fragment[rel + 1] if rel + 1 < len(fragment) else _EOS_ID
+                for _copy in range(max(1, opts.boundary_window_copies)):
+                    boundary_x.append(x)
+                    boundary_y.append(y)
+                    boundary_k.append(k)
+                # Mid-conversation window: the same boundary with the
+                # stream's own history before it — the layout llama.cpp
+                # renders once earlier turns exist.
+                b = item_start + rel
+                if b + 1 < len(stream):
+                    hs = max(0, b - self.cfg.context_len + 1)
+                    hk = b - hs + 1
+                    hx = [_PAD_ID] * self.cfg.context_len
+                    for j in range(hk):
+                        hx[j] = stream[hs + j]
+                    hy = [_PAD_ID] * self.cfg.context_len
+                    for j in range(hk - 1):
+                        hy[j] = hx[j + 1]
+                    hy[hk - 1] = stream[b + 1]
+                    for _copy in range(max(1, opts.boundary_window_copies)):
+                        boundary_x.append(hx)
+                        boundary_y.append(hy)
+                        boundary_k.append(hk)
         self._tokens_since_train = 0
 
         total_tokens = sum(len(self._encode_text(s)) for s in self._buffer)
@@ -419,16 +709,22 @@ class TransformerLM:
         # The training loop: each epoch shuffles the windows, runs Adam
         # batches at the run's learning rate, reports the epoch loss to the
         # progress callback, then decays the rate. patience + min_delta stop
-        # the run early when the loss stops improving.
+        # the run early when the MONITORED loss stops improving — the
+        # held-out loss when a validation split exists, else the training
+        # loss.
         lr = opts.learning_rate if opts.learning_rate is not None else self.cfg.learning_rate
         learning_rates: List[float] = []
         per_epoch: List[float] = []
+        val_epoch: List[float] = []
         best = math.inf
+        best_val = math.nan
+        best_weights: Optional[Dict[str, Any]] = None
         stagnant = 0
         ran = 0
         stopped_early = False
+        planned = max(1, opts.epochs)
 
-        for _ in range(max(1, opts.epochs)):
+        for _ in range(planned):
             rng.shuffle(order)
             loss_sum, loss_n = 0.0, 0
             for start_i in range(0, epoch_window_count, self.cfg.batch_size):
@@ -444,22 +740,47 @@ class TransformerLM:
             per_epoch.append(final_loss)
             learning_rates.append(lr)
             ran += 1
-            if opts.progress is not None:
-                opts.progress(ran, max(1, opts.epochs), final_loss)
 
-            if final_loss < best - opts.min_delta:
-                best = final_loss
+            # Held-out loss after this epoch's updates — the metric early
+            # stopping watches (training loss only when nothing is held out).
+            monitored = final_loss
+            if val_seqs is not None:
+                val_sum, val_n = 0.0, 0
+                for seq in val_seqs:
+                    seq_sum, _, seq_count, _ = self._score_sequence(seq)
+                    val_sum += seq_sum
+                    val_n += seq_count
+                val_loss = val_sum / val_n if val_n > 0 else math.nan
+                val_epoch.append(val_loss)
+                if not math.isnan(val_loss):
+                    monitored = val_loss
+            if opts.progress is not None:
+                opts.progress(ran, planned, final_loss)
+
+            if monitored < best - opts.min_delta:
+                best = monitored
+                best_val = val_epoch[-1] if (val_seqs is not None and val_epoch) else math.nan
+                if opts.restore_best:
+                    best_weights = self._take_snapshot()
                 stagnant = 0
             elif opts.patience > 0:
                 stagnant += 1
-                if stagnant >= opts.patience and ran < max(1, opts.epochs):
+                if stagnant >= opts.patience and ran < planned:
                     stopped_early = True
                     break
             lr *= opts.decay
 
+        # Roll the weights back to the best monitored epoch (default on):
+        # the caller trains for a MODEL, not a training-loss number. The
+        # snapshot also restores the last_loss it was taken with.
+        restored_best = False
+        if opts.restore_best and best_weights is not None and ran > 0:
+            self._restore_snapshot(best_weights)
+            restored_best = True
+
         self._epochs_trained += ran
         return TransformerTrainingReport(
-            ran, epoch_window_count,
+            ran, epoch_window_count if ran > 0 else 0,
             initial_loss if not math.isnan(initial_loss) else final_loss,
             final_loss, self.n_params, len(self._vocab), time.time() - start,
             learning_rates, per_epoch, stopped_early)
@@ -477,6 +798,7 @@ class TransformerLM:
             v = len(self._vocab)
             t = self.cfg.context_len
             d_logits = [[0.0] * v for _ in range(t)]
+            window_loss = 0.0
             for p in range(t):
                 if p >= k:
                     continue        # masked: zero gradient rows stay in place
@@ -958,10 +1280,55 @@ class TransformerLM:
                   if probs[i] > 1e-9]
         scored.sort(key=lambda pair: -pair[1])
         top = scored[:count]
-        total = sum(p for _, p in top)
+        total = sum(p for _, p, _ in top)
         if total <= 0:
             return []
-        return [TokenPrediction(tok, p / total) for tok, p in top]
+        return [TokenPrediction(tok, p / total) for tok, p, _ in top]
+
+    def predict_next_ids(self, ids: List[int], count: int = 5,
+                         include_specials: bool = False) -> List[TokenPrediction]:
+        """Token-id-level twin of :meth:`predict_next`: predictions after an
+        ALREADY-ENCODED context, best first. Exists because the runtime chat
+        prompt is token-structured — turn cues and dialogue markers
+        (``<think>``) are vocabulary ids no text encoding can produce — so
+        callers building llama.cpp-shaped prompts need the id path, and tests
+        need to probe the trained arcs directly. Untrained models return an
+        empty list. By default the specials (<eos>, <think>, </think>) are
+        excluded from the ranking; ``include_specials=True`` exposes them —
+        REQUIRED for close-decision probes (llama.cpp never filters them
+        when serving)."""
+        count = max(1, count)
+        if not self.is_trained or not ids:
+            return []
+        window = self._pad(list(ids))
+        cache = self._forward(window, training=False)
+        last = min(len(ids), self.cfg.context_len) - 1
+        probs = self._softmax(cache["logits"][last])
+        first = 0 if include_specials else self._special_count
+        scored = [(self._token_text(i), probs[i], i)
+                  for i in range(first, len(self._vocab))
+                  if probs[i] > 1e-9]
+        scored.sort(key=lambda pair: -pair[1])
+        top = scored[:count]
+        total = sum(p for _, p, _ in top)
+        if total <= 0:
+            return []
+        return [TokenPrediction(tok, p / total, tid) for tok, p, tid in top]
+
+    def _contains_open_think(self, ids: List[int]) -> bool:
+        """True when the token run holds a <think> whose </think> never came
+        — the "thinking is open" state in which generation must not stop
+        (the same rule llama-server applies when a chat template forces the
+        tag open). Word mode only; other modes never contain the markers."""
+        if not self._has_think_tokens:
+            return False
+        open_think = False
+        for tid in ids:
+            if tid == THINK_TOKEN_ID:
+                open_think = True
+            elif tid == THINK_END_TOKEN_ID:
+                open_think = False
+        return open_think
 
     def score(self, text: str) -> float:
         """Mean per-token log-probability of the text (0 = no opinion)."""
@@ -970,7 +1337,9 @@ class TransformerLM:
         encoded = self._encode_text(text or "")
         if not encoded:
             return 0.0
-        ids = [_BOS_ID] + encoded + [_EOS_ID]
+        # Stream framing (no <bos>: prompts run without one —
+        # add_bos_token=false): the scored text plus its closing <eos>.
+        ids = encoded + [_EOS_ID]
         total, n = 0.0, 0
         for pos in range(1, len(ids)):
             content = ids[max(0, pos - self.cfg.context_len):pos]
@@ -989,7 +1358,13 @@ class TransformerLM:
         Samples the real word tokens PLUS the end token — the stop behavior
         llama.cpp has (EOS is part of the distribution the model was trained
         to predict at sentence ends), so a finished sentence can end itself
-        instead of always running to ``max_tokens``. A no-triple guard re-
+        instead of always running to ``max_tokens``. While a ``<think>`` is
+        open (in the prompt tail or opened by generation, not yet closed)
+        EOS stays out of the pool — the same rule llama-server applies when
+        a template forces the thinking tag open, so the thought cannot
+        silently truncate before ``</think>``. The think markers themselves
+        stay excluded from the pool (a thought marker in free-running text
+        is :meth:`observe_dialogue`'s business). A no-triple guard re-
         samples away any token that would land three times in a row — the
         one degenerate loop a tiny word-level model falls into; doubles stay
         legal ("very very")."""
@@ -1008,15 +1383,16 @@ class TransformerLM:
                        for i in range(_EOS_ID, len(self._vocab))]
             # No-triple guard: zero the token the last two already are.
             if len(ids) >= 2 and ids[-1] == ids[-2]:
-                weights[ids[-1] - _EOS_ID] = 0.0
-            total = sum(weights) or 1.0
+                total -= weights.get(ids[-1], 0.0)
+                weights[ids[-1]] = 0.0
+            total = total or 1.0
             r = self._rng.random() * total
             acc = 0.0
             chosen = _EOS_ID
-            for i, wgt in enumerate(weights):
-                acc += wgt
+            for i in pool:
+                acc += weights[i]
                 if r <= acc:
-                    chosen = _EOS_ID + i
+                    chosen = i
                     break
             if chosen == _EOS_ID:
                 break
@@ -1039,8 +1415,9 @@ class TransformerLM:
         if not lines or not self.is_trained:
             return float("nan"), 0
         nll_sum = 0.0
+        known_sum = 0.0
         positions = 0
-        t = self.cfg.context_len
+        unk_targets = 0
         for line in lines:
             if not line or not line.strip():
                 continue
@@ -1083,7 +1460,15 @@ class TransformerLM:
                 "f1": b.f1, "bf1": b.bf1, "f2": b.f2, "bf2": b.bf2,
             } for b in self._blocks],
             "lnfg": self._lnfg, "lnfb": self._lnfb,
-            "buffer": list(self._buffer),
+            # Rolling training corpus carried across saves: plain sentences,
+            # plus the pre-encoded dialogue blocks from observe_dialogue.
+            # Order between sentences and dialogues is not preserved
+            # (dialogues re-enter after sentences) — each dialogue is
+            # self-contained, so only the stream's local neighborhood
+            # changes.
+            "buffer": [s for s, fragment in self._buffer if fragment is None],
+            "dialogues": [list(fragment) for _, fragment in self._buffer
+                          if fragment is not None],
             "tokens_observed": self._tokens_observed,
             "epochs_trained": self._epochs_trained,
             "last_loss": self._last_loss,
@@ -1127,7 +1512,17 @@ class TransformerLM:
             self._blocks = blocks
             self._lnfg = list(data.get("lnfg", [1.0] * cfg.dim))
             self._lnfb = list(data.get("lnfb", [0.0] * cfg.dim))
-            self._buffer = list(data.get("buffer", []))
+            self._buffer = [(s, None) for s in data.get("buffer", [])]
+            # Pre-encoded dialogue blocks re-enter the buffer after the
+            # sentences (word mode only — byte-mode pieces cannot carry the
+            # think markers). A dialogue saved under an older vocabulary (no
+            # think markers) would index out of range — skip such blocks.
+            dialogues = data.get("dialogues")
+            if dialogues is not None and self.cfg.tokenizer == ModelTokenizer.WORD:
+                for d in dialogues:
+                    fragment = [int(x) for x in d]
+                    if all(0 <= x < len(self._vocab) for x in fragment):
+                        self._buffer.append((None, fragment))
             self._tokens_observed = int(data.get("tokens_observed", 0))
             self._epochs_trained = int(data.get("epochs_trained", 0))
             self._last_loss = float(data.get("last_loss", 0.0))
