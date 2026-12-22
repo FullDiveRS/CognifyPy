@@ -114,22 +114,6 @@ Hosts that reason outside the loop call the deterministic resolver
 directly: `cognify.thinking.thinking_auto.choose(text, has_direct_answer,
 recalled_count, emotion_intensity, epistemic_gap, ceiling)`.
 
-**Training the think protocol for export.** The exported GGUF's chat
-template ends its thinking cue with a literal `<think>` (llama.cpp's
-reasoning protocol), so a served model needs the whole turn structure —
-user turn, effort line, cue, thought, `</think>`, answer — inside its
-weights. `effort_training.generate_arcs()` +
-`mind.observe_dialogue(user, thought, answer, effort)` train exactly that
-as contiguous fragments, with the `user ` role prefix the template renders
-and the think markers as word-mode tokens; the think-close boundary
-windows teach the answer bridge past `</think>`. Train to convergence
-before exporting (~150 epochs, `boundary_window_copies=3` at dim 32 /
-layers 2 / context 24) and the served model streams its thought before
-`</think>` and the reply after it, with `reasoning_effort` stretching the
-thought. See the documentation's export section for the specifics
-(single-piece think specials; `</think>` typed normal so the sampler may
-emit it).
-
 **Reasoning levels + token budgets, lined up with thinking.** Reasoning
 has its OWN ladder — `ReasoningLevel` (`low` … `max`) with
 `ReasoningCeiling` (`only1` … `only5`), enums mirroring the thinking ones

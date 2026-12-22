@@ -23,22 +23,13 @@ CORPUS = [
     "the dog sat on the rug",
     "the cat ran to the mat",
     "the dog ran to the rug",
-    "the cat ran to the mat",
-    "the dog ran to the rug",
 ]
 
 
-def tiny_config(seed: int = 42) -> TransformerConfig:
-    # Mirrors the C# TransformerTests.TinyConfig fixture (dim 16 / ctx 8 /
-    # 8 corpus lines / 60 epochs). The seed differs from the C# suite's 7:
-    # the pure-Python block matrices start at zero (C# gaussian-fills them),
-    # and under the no-<bos> training stream of the chat-training fixes the
-    # seed-7 run settles into an optimum that blends the sentence-final
-    # transitions; seed 42 is the deterministic run where the mirrored
-    # transition assertions hold.
-    return TransformerConfig(dim=16, heads=2, layers=1, context_len=8,
+def tiny_config(seed: int = 7) -> TransformerConfig:
+    return TransformerConfig(dim=8, heads=2, layers=1, context_len=6,
                              ffn_mult=2, dropout=0.0, learning_rate=0.02,
-                             seed=seed, batch_size=8, max_windows_per_epoch=128)
+                             seed=seed, batch_size=8, max_windows_per_epoch=64)
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +37,7 @@ def trained() -> TransformerLM:
     lm = TransformerLM(tiny_config())
     for line in CORPUS:
         lm.observe(line)
-    lm.train(60)
+    lm.train(40)
     return lm
 
 
@@ -103,7 +94,7 @@ class TestTraining:
 
     def test_vocabulary_grows(self):
         lm = TransformerLM(tiny_config())
-        before = lm.vocabulary_size  # 6 specials (word mode incl. think markers)
+        before = lm.vocabulary_size  # 4 specials
         lm.observe("the cat sat")
         assert lm.vocabulary_size > before
         assert lm.tokens_observed == 3

@@ -135,6 +135,25 @@ class EmotionalState:
                 best, best_v = name, v
         return best
 
+    # ROUND 22 addon — stimulus bias: nudge emotions from a few known
+    # words. Additive and explicit: nothing happens unless called.
+    def apply_bias(self, text: str) -> Dict[str, float]:
+        bias_words = {
+            "wonderful": {"joy": 0.15}, "love": {"joy": 0.2},
+            "terrible": {"sadness": 0.15}, "scared": {"fear": 0.15},
+            "surprised": {"surprise": 0.15}, "angry": {"anger": 0.15},
+            "grateful": {"joy": 0.1, "trust": 0.1},
+        }
+        applied: Dict[str, float] = {}
+        low = (text or "").lower()
+        for word, deltas in bias_words.items():
+            if word in low:
+                for name, delta in deltas.items():
+                    if name in self._values:
+                        self.boost(name, delta)
+                        applied[name] = applied.get(name, 0.0) + delta
+        return applied
+
     def snapshot(self) -> Dict[str, float]:
         return dict(self._values)
 

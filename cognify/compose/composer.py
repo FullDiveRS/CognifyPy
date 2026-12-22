@@ -186,6 +186,18 @@ class ResponseComposer:
     def _candidates(self, ctx: CognitiveContext) -> Dict[str, tuple]:
         cands: Dict[str, tuple] = {}
 
+        # Trained dialogue: when the utterance matches a trained exemplar
+        # (the corpus's "how to respond to hello / how are you" pairs), the
+        # trained reply leads — retrieval beats re-deriving a greeting from
+        # word statistics on a small model. Mirrors the C# composer hook.
+        dialogues = getattr(self, "dialogues", None)
+        if dialogues is not None and len(dialogues) > 0:
+            text = ctx.stimulus.text if ctx.stimulus is not None else ""
+            hit = dialogues.best_match(text)
+            if hit is not None:
+                reply, score = hit
+                cands["dialogue"] = (reply, 0.6 + 0.25 * score)
+
         direct = self._direct_text(ctx)
         if direct:
             cands["direct"] = (direct, self._direct_confidence(ctx))

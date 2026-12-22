@@ -11,6 +11,7 @@ class KnowledgeBase:
     """Stores facts and answers inheritance-aware structural queries."""
 
     def __init__(self) -> None:
+        self._access = {}  # ROUND 22 addon: subject access counts
         self._facts: List[Fact] = []
         self._index: Dict[Tuple[str, str, str], Fact] = {}
         self._by_subject: Dict[str, List[Fact]] = {}
@@ -40,6 +41,8 @@ class KnowledgeBase:
         return self._index.get((subject, predicate, obj))
 
     def about(self, subject: str, predicate: Optional[str] = None) -> List[Fact]:
+        if subject:
+            self._access[subject] = self._access.get(subject, 0) + 1
         found = self._by_subject.get(subject, [])
         if predicate:
             found = [f for f in found if f.predicate == predicate]
@@ -50,6 +53,17 @@ class KnowledgeBase:
 
     def facts(self) -> List[Fact]:
         return list(self._facts)
+
+    # ROUND 22 addon — access tracking: which subjects the mind keeps
+    # coming back to, so recall can be prioritized honestly.
+    def touch(self, subject: str) -> int:
+        if subject:
+            self._access[subject] = self._access.get(subject, 0) + 1
+        return self._access.get(subject, 0)
+
+    def most_accessed(self, n: int = 3) -> List[str]:
+        ranked = sorted(self._access.items(), key=lambda kv: (-kv[1], kv[0]))
+        return [s for s, _ in ranked[:n]]
 
     def size(self) -> int:
         return len(self._facts)

@@ -44,6 +44,60 @@ def _canonical(name: str) -> str:
     return key
 
 
+# ---- ROUND 22: the fleet (50 micro-modules) ---------------------
+from .fleet import (
+    FleetRhymeModule,
+    FleetOppositeModule,
+    FleetSynonymModule,
+    FleetTranslateModule,
+    FleetAcronymMeaningModule,
+    FleetCapitalCityModule,
+    FleetCurrencyModule,
+    FleetLanguageModule,
+    FleetEmojiModule,
+    FleetZodiacModule,
+    FleetBirthstoneModule,
+    FleetColorMixModule,
+    FleetMetaphorModule,
+    FleetSimileModule,
+    FleetMorseModule,
+    FleetSpellingModule,
+    FleetLeetModule,
+    FleetPigLatinModule,
+    FleetBackwardsModule,
+    FleetAcronymizeModule,
+    FleetLetterCountModule,
+    FleetWordCountModule,
+    FleetPalindromeModule,
+    FleetPluralizeModule,
+    FleetShoutModule,
+    FleetWhisperModule,
+    FleetReadingTimeModule,
+    FleetRomanModule,
+    FleetBinaryModule,
+    FleetPrimeModule,
+    FleetGcdLcmModule,
+    FleetPercentModule,
+    FleetTipModule,
+    FleetSplitModule,
+    FleetAgeModule,
+    FleetWeekdayModule,
+    FleetDaysBetweenModule,
+    FleetTodayModule,
+    FleetNotesModule,
+    FleetListModule,
+    FleetPronounModule,
+    FleetRiddleModule,
+    FleetNumberGuessModule,
+    FleetNicknameModule,
+    FleetJokeModule,
+    FleetPunModule,
+    FleetMagic8Module,
+    FleetDiceModule,
+    FleetCoinModule,
+    FleetRpsModule,
+)
+
 class MindBuilder:
     """Fluent builder.
 
@@ -57,6 +111,7 @@ class MindBuilder:
     """
 
     def __init__(self, name: str = "Cognify") -> None:
+        self._fleet_modules = []  # ROUND 22 fleet
         self.name = name
         self._seed = 42
         self._personality: Optional[Personality] = None
@@ -399,6 +454,20 @@ class MindBuilder:
     def enable_code(self, enabled: bool = True) -> "MindBuilder":
         return self._set_cap("code", enabled)
 
+    def enable_coding_agent(self, enabled: bool = True) -> "MindBuilder":
+        """ROUND 23 alias — merged with enable_code(): one capability drives
+        the code module, the coding agent and its addon bundle."""
+        return self.enable_code(enabled=enabled)
+
+    def with_coding_agent(self, enabled: bool = True) -> "MindBuilder":
+        """ROUND 23 alias — C#-parity name for enable_coding_agent()."""
+        return self.enable_code(enabled=enabled)
+
+    def enable_human_skills(self, enabled: bool = True) -> "MindBuilder":
+        """ROUND 25 — twenty human-like skill modules (empathy, mentor,
+        wisdom, boundaries, ...) ride the Mind as one capability."""
+        return self._set_cap("human_skills", enabled)
+
     def enable_media_generation(self, enabled: bool = True) -> "MindBuilder":
         return self._set_cap("media_generation", enabled)
 
@@ -498,6 +567,259 @@ class MindBuilder:
         return self
 
     # ------------------------------------------------------------------ build
+
+
+
+    def with_rhyme_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — rhymes for common words."""
+        self._fleet_modules.append(FleetRhymeModule())
+        return self
+
+    def with_opposites(self) -> "MindBuilder":
+        """ROUND 22 fleet — antonyms for common words."""
+        self._fleet_modules.append(FleetOppositeModule())
+        return self
+
+    def with_synonyms(self) -> "MindBuilder":
+        """ROUND 22 fleet — synonym suggestions."""
+        self._fleet_modules.append(FleetSynonymModule())
+        return self
+
+    def with_translator(self) -> "MindBuilder":
+        """ROUND 22 fleet — a tiny EN table (ES/FR/DE/IT)."""
+        self._fleet_modules.append(FleetTranslateModule())
+        return self
+
+    def with_acronym_meanings(self) -> "MindBuilder":
+        """ROUND 22 fleet — what acronyms stand for."""
+        self._fleet_modules.append(FleetAcronymMeaningModule())
+        return self
+
+    def with_capital_cities(self) -> "MindBuilder":
+        """ROUND 22 fleet — world capitals."""
+        self._fleet_modules.append(FleetCapitalCityModule())
+        return self
+
+    def with_currency_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — currencies by country."""
+        self._fleet_modules.append(FleetCurrencyModule())
+        return self
+
+    def with_language_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — spoken languages by country."""
+        self._fleet_modules.append(FleetLanguageModule())
+        return self
+
+    def with_emoji_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — emoji for common nouns."""
+        self._fleet_modules.append(FleetEmojiModule())
+        return self
+
+    def with_zodiac(self) -> "MindBuilder":
+        """ROUND 22 fleet — zodiac signs from birthdays."""
+        self._fleet_modules.append(FleetZodiacModule())
+        return self
+
+    def with_birthstones(self) -> "MindBuilder":
+        """ROUND 22 fleet — birthstones by month."""
+        self._fleet_modules.append(FleetBirthstoneModule())
+        return self
+
+    def with_color_mixing(self) -> "MindBuilder":
+        """ROUND 22 fleet — what mixed colors make."""
+        self._fleet_modules.append(FleetColorMixModule())
+        return self
+
+    def with_metaphors(self) -> "MindBuilder":
+        """ROUND 22 fleet — ready metaphors."""
+        self._fleet_modules.append(FleetMetaphorModule())
+        return self
+
+    def with_similes(self) -> "MindBuilder":
+        """ROUND 22 fleet — ready similes."""
+        self._fleet_modules.append(FleetSimileModule())
+        return self
+
+    def with_morse(self) -> "MindBuilder":
+        """ROUND 22 fleet — morse encoding A-Z, 0-9."""
+        self._fleet_modules.append(FleetMorseModule())
+        return self
+
+    def with_spelling_bee(self) -> "MindBuilder":
+        """ROUND 22 fleet — spell a word letter by letter."""
+        self._fleet_modules.append(FleetSpellingModule())
+        return self
+
+    def with_leetspeak(self) -> "MindBuilder":
+        """ROUND 22 fleet — leetspeak transforms."""
+        self._fleet_modules.append(FleetLeetModule())
+        return self
+
+    def with_pig_latin(self) -> "MindBuilder":
+        """ROUND 22 fleet — pig latin transforms."""
+        self._fleet_modules.append(FleetPigLatinModule())
+        return self
+
+    def with_backwards_speaker(self) -> "MindBuilder":
+        """ROUND 22 fleet — say a word backwards."""
+        self._fleet_modules.append(FleetBackwardsModule())
+        return self
+
+    def with_acronym_maker(self) -> "MindBuilder":
+        """ROUND 22 fleet — build an acronym from a phrase."""
+        self._fleet_modules.append(FleetAcronymizeModule())
+        return self
+
+    def with_letter_counter(self) -> "MindBuilder":
+        """ROUND 22 fleet — count letters in a word."""
+        self._fleet_modules.append(FleetLetterCountModule())
+        return self
+
+    def with_word_counter(self) -> "MindBuilder":
+        """ROUND 22 fleet — count words in a sentence."""
+        self._fleet_modules.append(FleetWordCountModule())
+        return self
+
+    def with_palindrome_check(self) -> "MindBuilder":
+        """ROUND 22 fleet — palindrome checks."""
+        self._fleet_modules.append(FleetPalindromeModule())
+        return self
+
+    def with_pluralizer(self) -> "MindBuilder":
+        """ROUND 22 fleet — plural forms with rules."""
+        self._fleet_modules.append(FleetPluralizeModule())
+        return self
+
+    def with_shouter(self) -> "MindBuilder":
+        """ROUND 22 fleet — SHOUT a phrase."""
+        self._fleet_modules.append(FleetShoutModule())
+        return self
+
+    def with_whisperer(self) -> "MindBuilder":
+        """ROUND 22 fleet — whisper a phrase."""
+        self._fleet_modules.append(FleetWhisperModule())
+        return self
+
+    def with_reading_time(self) -> "MindBuilder":
+        """ROUND 22 fleet — reading-time estimates."""
+        self._fleet_modules.append(FleetReadingTimeModule())
+        return self
+
+    def with_roman_numerals(self) -> "MindBuilder":
+        """ROUND 22 fleet — roman numerals both ways."""
+        self._fleet_modules.append(FleetRomanModule())
+        return self
+
+    def with_binary(self) -> "MindBuilder":
+        """ROUND 22 fleet — binary both ways."""
+        self._fleet_modules.append(FleetBinaryModule())
+        return self
+
+    def with_prime_check(self) -> "MindBuilder":
+        """ROUND 22 fleet — primality + factors."""
+        self._fleet_modules.append(FleetPrimeModule())
+        return self
+
+    def with_gcd_lcm(self) -> "MindBuilder":
+        """ROUND 22 fleet — gcd and lcm."""
+        self._fleet_modules.append(FleetGcdLcmModule())
+        return self
+
+    def with_percent_of(self) -> "MindBuilder":
+        """ROUND 22 fleet — 'what percent of A is B'."""
+        self._fleet_modules.append(FleetPercentModule())
+        return self
+
+    def with_tip_calc(self) -> "MindBuilder":
+        """ROUND 22 fleet — tip + total."""
+        self._fleet_modules.append(FleetTipModule())
+        return self
+
+    def with_split_bill(self) -> "MindBuilder":
+        """ROUND 22 fleet — split a bill N ways."""
+        self._fleet_modules.append(FleetSplitModule())
+        return self
+
+    def with_age_from_year(self) -> "MindBuilder":
+        """ROUND 22 fleet — age from a birth year."""
+        self._fleet_modules.append(FleetAgeModule())
+        return self
+
+    def with_weekday_of(self) -> "MindBuilder":
+        """ROUND 22 fleet — weekday of a date."""
+        self._fleet_modules.append(FleetWeekdayModule())
+        return self
+
+    def with_days_between(self) -> "MindBuilder":
+        """ROUND 22 fleet — days between two dates."""
+        self._fleet_modules.append(FleetDaysBetweenModule())
+        return self
+
+    def with_date_today(self) -> "MindBuilder":
+        """ROUND 22 fleet — today's date from the clock."""
+        self._fleet_modules.append(FleetTodayModule())
+        return self
+
+    def with_note_keeper(self) -> "MindBuilder":
+        """ROUND 22 fleet — note to self + recall."""
+        self._fleet_modules.append(FleetNotesModule())
+        return self
+
+    def with_list_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — a personal list (add/show/remove/clear)."""
+        self._fleet_modules.append(FleetListModule())
+        return self
+
+    def with_pronoun_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — store + recall pronouns."""
+        self._fleet_modules.append(FleetPronounModule())
+        return self
+
+    def with_riddle_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — riddles with revealable answers."""
+        self._fleet_modules.append(FleetRiddleModule())
+        return self
+
+    def with_number_guess(self) -> "MindBuilder":
+        """ROUND 22 fleet — higher/lower guessing game."""
+        self._fleet_modules.append(FleetNumberGuessModule())
+        return self
+
+    def with_nickname_forge(self) -> "MindBuilder":
+        """ROUND 22 fleet — nicknames for names."""
+        self._fleet_modules.append(FleetNicknameModule())
+        return self
+
+    def with_joke_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — a rotation of clean jokes."""
+        self._fleet_modules.append(FleetJokeModule())
+        return self
+
+    def with_pun_book(self) -> "MindBuilder":
+        """ROUND 22 fleet — puns by topic."""
+        self._fleet_modules.append(FleetPunModule())
+        return self
+
+    def with_magic_8ball(self) -> "MindBuilder":
+        """ROUND 22 fleet — the 8 ball's verdicts."""
+        self._fleet_modules.append(FleetMagic8Module())
+        return self
+
+    def with_dice_roller(self) -> "MindBuilder":
+        """ROUND 22 fleet — deterministic dice rolls."""
+        self._fleet_modules.append(FleetDiceModule())
+        return self
+
+    def with_coin_flipper(self) -> "MindBuilder":
+        """ROUND 22 fleet — deterministic coin flips."""
+        self._fleet_modules.append(FleetCoinModule())
+        return self
+
+    def with_rock_paper_scissors(self) -> "MindBuilder":
+        """ROUND 22 fleet — play a hand."""
+        self._fleet_modules.append(FleetRpsModule())
+        return self
+
     def build(self) -> Mind:
         from ..capabilities.tool_use import ToolRegistry
 
@@ -513,6 +835,9 @@ class MindBuilder:
             capabilities.append(AudioCapability())
         if self._caps.get("code"):
             capabilities.append(CodeCapability())
+        if self._caps.get("human_skills"):
+            from ..capabilities.human_skills import HumanSkillsCapability
+            capabilities.append(HumanSkillsCapability())
         if self._caps.get("media_generation"):
             capabilities.append(MediaGenerationCapability())
         if self._caps.get("tool_use"):
@@ -522,7 +847,8 @@ class MindBuilder:
         capabilities.extend(self._extra_caps)
 
         personality = self._personality or Personality()
-        return Mind(name=self.name, seed=self._seed, personality=personality,
+        # ROUND 22: attach the fleet the builder collected.
+        mind = Mind(name=self.name, seed=self._seed, personality=personality,
                     emotion_sensitivity=self._emotion_sensitivity,
                     memory_capacity=self._memory_capacity,
                     encoder_dims=self._encoder_dims,
@@ -538,6 +864,8 @@ class MindBuilder:
                     explore_max_pages=self._explore_max_pages,
                     flags=dict(self._flags), capabilities=capabilities,
                     tools_registry=registry, user_tools=list(self._tools))
+        mind._fleet.extend(self._fleet_modules)
+        return mind
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"MindBuilder(name={self.name!r})"
