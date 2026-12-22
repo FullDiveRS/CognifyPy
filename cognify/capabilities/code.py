@@ -133,6 +133,23 @@ class CodeCapability(Capability):
     description = "Understands and writes small programs (real AST analysis)."
     phase = "perceive"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # ROUND 23: the merged coding-agent addon bundle.
+        from .agent_addons import AgentBundle
+        self.addons = AgentBundle()
+
+    # ROUND 23 — agent mode: run a full task (plan, draft, audit, revise,
+    # verify, report). Every run is recorded in the journal and its file in
+    # the workspace map.
+    def run_task(self, task: str, cycle: int = 0):
+        run = self.addons.agent.run(task, cycle)
+        self.addons.journal.record(cycle, "agent-run",
+                                   f"{run.task_kind} in {run.language} — {len(run.steps)} step(s)")
+        self.addons.workspace.add_file(run.file_name, run.language,
+                                       run.code.count("\n") + 1)
+        return run
+
     def can_handle(self, stimulus: Stimulus, ctx=None) -> bool:
         text = stimulus.text or ""
         if stimulus.modality.value == "code":

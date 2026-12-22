@@ -30,17 +30,13 @@ _SENTENCE_SPLIT = re.compile(r"[.!?\;\n\r]+")
 
 
 class TokenPrediction:
-    """One next-token prediction: the token and its normalized probability.
-    ``token_id`` is the vocabulary id when the prediction comes from the
-    neural model's id-level API (:meth:`TransformerLM.predict_next_ids`), or
-    -1 when the caller only named a string (the n-gram path)."""
+    """One next-token prediction: the token and its normalized probability."""
 
-    __slots__ = ("token", "probability", "token_id")
+    __slots__ = ("token", "probability")
 
-    def __init__(self, token: str, probability: float, token_id: int = -1) -> None:
+    def __init__(self, token: str, probability: float) -> None:
         self.token = token
         self.probability = probability
-        self.token_id = token_id
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"TokenPrediction({self.token!r}, {self.probability:.3f})"

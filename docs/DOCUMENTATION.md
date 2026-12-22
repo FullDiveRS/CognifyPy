@@ -588,47 +588,6 @@ What each format carries:
 
 `ExportOptions` tunes the bundle (model name, vocab size, quant type, context/batch/epochs/lr/threads); tune the mind itself via `MindBuilder` before exporting. Honest scope: a Cognify mind is a cognitive architecture, not an LLM-scale model — the exports are real, spec-compliant artifacts (training seeds, LoRA bases, weight snapshots, runnable tiny LMs), and the `-llamacpp` GGUF is verified end-to-end with llama.cpp, llama-cpp-python and Unsloth.
 
-### Dialogue arcs — training the whole think protocol (`observe_dialogue`)
-
-The exported chat template ends its thinking cue with a literal `<think>`
-(llama.cpp's reasoning protocol), so a served model needs the whole turn
-structure — user turn, effort line, cue, thought, `</think>`, answer —
-inside its weights. `effort_training.generate_arcs()` +
-`mind.observe_dialogue(user, thought, answer, effort)` train exactly that as
-ONE contiguous fragment per arc (word mode only): the `user ` role prefix
-the template renders, the optional `effort <level>` line, the
-`assistant thought` cue, a thought that grows with the effort rung, and the
-answer; a `None` thought trains the direct-answer arc the
-`enable_thinking=false` cue needs. The think markers enter as tokens, so
-generation learns to close the thought with `</think>` before speaking.
-
-`TransformerTrainOptions.boundary_window_copies` (default 2) guarantees each
-structural boundary a full-length window every epoch, in both deployment
-layouts (arc alone = a conversation's first message; arc with stream history
-behind it): the bare assistant cue (→ the answer's first word), the
-think-open marker (`<think>` → the thought's first word — the template puts
-`<think>` IN the prompt, so generation starts there), the think-close marker
-(→ the answer's first word) and the fragment's last token (→ `<eos>`).
-Think-close windows that cannot hold the user turn (arc longer than the
-context) are skipped — they teach the answer marginally and drown the
-discriminating short-arc signal. Thought material is fixed per effort rung
-(`THOUGHT_POOL`, 4-word phrases in fixed order): a cycled pool makes every
-phrase transition ambiguous and the model never closes its thought.
-
-Export specifics for the protocol: the six word-mode specials (`<pad>
-<unk> <bos> <eos> <think> </think>`) are exported as SINGLE GGUF pieces —
-llama.cpp matches specials by exact string BEFORE its GPT-2 pre-tokenizer
-runs; `<think>` is typed CONTROL (input matching) while `</think>` is typed
-NORMAL, because the sampler refuses to emit CONTROL tokens (measured:
-`</think>` top-1 at ~0.77 probability at the thought-close decision,
-silently dropped), prompts never contain `</think>`, and the reasoning
-parser splits the generated TEXT on the literal string. Train the arcs to
-convergence BEFORE exporting (~150 epochs, `boundary_window_copies=3` at
-dim 32 / layers 1 / context 24 — a plain arc fits a 24-token window whole);
-prose held-out validation stalls long before the dialogue protocol
-converges. Then verify by serving: `reasoning_content` carries the thought,
-`content` the answer, `reasoning_effort` stretches the thought.
-
 ---
 
 ## 9. Serving a mind with llama.cpp / Unsloth

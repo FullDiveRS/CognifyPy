@@ -40,6 +40,7 @@ class AssociativeMemory:
         self.capacity = max(10, int(capacity))
         self.similarity = similarity
         self._records: List[MemoryRecord] = []
+        self._archived: List[MemoryRecord] = []   # FEATURE 3: shelved, not deleted
 
     # -- writing ---------------------------------------------------------------
     def add(self, content: str, kind: str = "episode", importance: float = 0.5,
@@ -51,10 +52,30 @@ class AssociativeMemory:
                            strength=clamp(0.4 + 0.4 * importance),
                            tags=set(tags or set()))
         self._link(rec)
+        from .recall_ranker import extract_tags
+        rec.tags.update(extract_tags(rec.content))
         self._records.append(rec)
         if len(self._records) > self.capacity:
             self._evict()
         return rec
+
+    # -- deliberate forgetting (FEATURE 3, round 10) ---------------------------
+    def archive_weakest(self, max_count: int = 10,
+                        importance_floor: float = 0.35) -> List[MemoryRecord]:
+        """Demotes the weakest records (by the operator's importance tag,
+        which never decays) into an archive — shelved, not deleted: recall
+        can still raise an archived memory on a strong match."""
+        weak = sorted((m for m in self._records
+                       if m.importance < importance_floor),
+                      key=lambda m: (m.importance, m.strength))[:max(0, max_count)]
+        for m in weak:
+            self._records.remove(m)
+        self._archived.extend(weak)
+        return list(weak)
+
+    @property
+    def archived_count(self) -> int:
+        return len(getattr(self, "_archived", []))
 
     def _link(self, rec: MemoryRecord) -> None:
         for other in self._records:
@@ -79,11 +100,13 @@ class AssociativeMemory:
     # -- reading ---------------------------------------------------------------
     def recall(self, query: str, k: int = 3) -> List[Tuple[MemoryRecord, float]]:
         """Top-k records by spreading activation."""
-        if not self._records:
+        if not self._records and not self._archived:
             return []
         qt = set(tokenize(query))
         scored: List[Tuple[MemoryRecord, float]] = []
-        for rec in self._records:
+        # FEATURE 3: archived memories can resurface on a strong match —
+        # they compete by the same score (shelved, not deleted).
+        for rec in list(self._records) + list(self._archived):
             direct = jaccard(qt, tokenize(rec.content))
             if direct <= 0.0:
                 continue
@@ -109,6 +132,7 @@ class AssociativeMemory:
     def touch(self, rec: MemoryRecord) -> None:
         rec.strength = clamp(rec.strength + 0.1)
         rec.last_access = now()
+        rec._spaced = getattr(rec, "_spaced", 0) + 1
 
     def find(self, content: str) -> Optional[MemoryRecord]:
         content = content.strip().lower()
@@ -119,9 +143,13 @@ class AssociativeMemory:
 
     # -- maintenance ------------------------------------------------------------
     def tick(self, decay: float = 0.015) -> None:
-        """Passive consolidation: unused traces fade, never below 0.1."""
+        """Passive consolidation: unused traces fade, never below 0.1.
+        FEATURE 55: traces that have been recalled decay more slowly
+        (Ebbinghaus spacing effect)."""
+        from .recall_ranker import spaced_decay
         for rec in self._records:
-            rec.strength = max(0.1, rec.strength * (1.0 - decay))
+            spaced = getattr(rec, "_spaced", 0)
+            rec.strength = max(0.1, rec.strength * (1.0 - spaced_decay(decay, spaced)))
 
     def all(self) -> List[MemoryRecord]:
         return list(self._records)
